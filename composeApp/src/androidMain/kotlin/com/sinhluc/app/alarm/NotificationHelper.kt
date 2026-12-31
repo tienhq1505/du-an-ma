@@ -17,6 +17,7 @@ import com.sinhluc.app.MainActivity
 import com.sinhluc.app.R
 import com.sinhluc.app.data.alarm.AlarmCommand
 import com.sinhluc.app.data.alarm.AlarmRequestCodes
+import com.sinhluc.app.data.alarm.MultiAlarmStateMachine
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -180,7 +181,9 @@ object NotificationHelper {
             .setAutoCancel(true)
             .setContentIntent(contentPendingIntent)
 
-        actionProvider?.invoke(dpContext, cmd)?.forEach { action ->
+        val actions = actionProvider?.invoke(dpContext, cmd)
+            ?: buildDefaultActions(dpContext, cmd)
+        actions.forEach { action ->
             builder.addAction(action)
         }
 
@@ -190,5 +193,52 @@ object NotificationHelper {
         } catch (_: Throwable) {
             NotificationSendOutcome.FAILED_EXCEPTION
         }
+    }
+
+    /**
+     * Xây dựng trực tiếp nút "Xong" và "Hoãn 15 phút" (tối đa 2 lần) bằng Broadcast PendingIntent.
+     * Hoạt động ngay cả khi tiến trình vừa khởi động lạnh trong chế độ Direct Boot (chưa mở khóa).
+     */
+    private fun buildDefaultActions(
+        dpContext: Context,
+        cmd: AlarmCommand.ShowTaskNotification
+    ): List<NotificationCompat.Action> {
+        val list = mutableListOf<NotificationCompat.Action>()
+
+        val doneIntent = Intent(dpContext, NotificationActionReceiver::class.java).apply {
+            action = NotificationActionReceiver.ACTION_NOTIFICATION_DONE
+            putExtra(AlarmCoordinator.EXTRA_TASK_ID, cmd.taskId)
+            putExtra(AlarmCoordinator.EXTRA_ALARM_SLOT_ID, cmd.alarmSlotId)
+            putExtra(AlarmCoordinator.EXTRA_SCHEDULED_FOR_DATE, cmd.scheduledForDate)
+            putExtra(AlarmCoordinator.EXTRA_SNOOZE_COUNT, cmd.snoozeCount)
+            addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+        }
+        val donePi = PendingIntent.getBroadcast(
+            dpContext,
+            AlarmRequestCodes.doneActionRequestCode(cmd.alarmSlotId),
+            doneIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        list += NotificationCompat.Action.Builder(0, "Xong", donePi).build()
+
+        if (MultiAlarmStateMachine.canSnooze(cmd.snoozeCount)) {
+            val snoozeIntent = Intent(dpContext, NotificationActionReceiver::class.java).apply {
+                action = NotificationActionReceiver.ACTION_NOTIFICATION_SNOOZE
+                putExtra(AlarmCoordinator.EXTRA_TASK_ID, cmd.taskId)
+                putExtra(AlarmCoordinator.EXTRA_ALARM_SLOT_ID, cmd.alarmSlotId)
+                putExtra(AlarmCoordinator.EXTRA_SCHEDULED_FOR_DATE, cmd.scheduledForDate)
+                putExtra(AlarmCoordinator.EXTRA_SNOOZE_COUNT, cmd.snoozeCount)
+                addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+            }
+            val snoozePi = PendingIntent.getBroadcast(
+                dpContext,
+                AlarmRequestCodes.snoozeActionRequestCode(cmd.alarmSlotId),
+                snoozeIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            list += NotificationCompat.Action.Builder(0, "Hoãn 15 phút", snoozePi).build()
+        }
+
+        return list
     }
 }

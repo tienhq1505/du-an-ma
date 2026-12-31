@@ -292,6 +292,57 @@ object AlarmCoordinator {
     }
 
     @Synchronized
+    fun handleSnoozeAlarmBroadcast(context: Context, taskId: String) {
+        val dpContext = toDeviceProtectedContext(context)
+        val now = System.currentTimeMillis()
+        applyTransitionLocked(dpContext, now) { state ->
+            MultiAlarmStateMachine.onSnoozeAlarmTriggered(
+                state = state,
+                taskId = taskId
+            )
+        }
+    }
+
+    @Synchronized
+    fun handleSnoozeActionBroadcast(
+        context: Context,
+        taskId: String,
+        scheduledForDate: String
+    ) {
+        val dpContext = toDeviceProtectedContext(context)
+        val now = System.currentTimeMillis()
+        applyTransitionLocked(dpContext, now) { state ->
+            MultiAlarmStateMachine.onSnoozeActionClicked(
+                state = state,
+                taskId = taskId,
+                scheduledForDateFromAction = scheduledForDate,
+                nowMillis = now
+            )
+        }
+    }
+
+    @Synchronized
+    fun handleDoneActionBroadcast(
+        context: Context,
+        taskId: String,
+        alarmSlotId: Int,
+        scheduledForDate: String
+    ) {
+        val dpContext = toDeviceProtectedContext(context)
+        val now = System.currentTimeMillis()
+        applyTransitionLocked(dpContext, now) { state ->
+            MultiAlarmStateMachine.onDoneActionClicked(
+                state = state,
+                taskId = taskId,
+                alarmSlotIdFromAction = alarmSlotId,
+                scheduledForDateFromAction = scheduledForDate,
+                nowMillis = now,
+                timeZone = TimeZone.currentSystemDefault()
+            )
+        }
+    }
+
+    @Synchronized
     fun rescheduleOrCatchUp(context: Context) {
         val dpContext = toDeviceProtectedContext(context)
         val now = System.currentTimeMillis()

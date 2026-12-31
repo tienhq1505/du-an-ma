@@ -201,6 +201,203 @@ object MultiAlarmStateMachine {
     const val MAX_SNOOZE_COUNT = 2
     const val SNOOZE_DURATION_MILLIS = 15 * 60_000L
 
+    fun canSnooze(snoozeCount: Int): Boolean = snoozeCount < MAX_SNOOZE_COUNT
+
+    /**
+     * Xử lý khi người dùng bấm nút "Hoãn 15 phút" trên thông báo:
+     * - Dùng snoozeTriggerRequestCode riêng, TUYỆT ĐỐI không ghi đè nextRegularDate / regularTriggerRequestCode của ngày sau.
+     * - Giữ nguyên scheduledForDate của lần nhắc này (kể cả khi hoãn trôi qua nửa đêm).
+     * - Tối đa 2 lần hoãn cho mỗi phiên nhắc.
+     */
+    fun onSnoozeActionClicked(
+        state: DpAlarmStoreState,
+        taskId: String,
+        scheduledForDateFromAction: String,
+        nowMillis: Long
+    ): AlarmTransitionResult {
+        val entry = state.entries[taskId] ?: return AlarmTransitionResult(state, emptyList())
+        val commands = mutableListOf<AlarmCommand>(
+            AlarmCommand.DismissTaskNotification(entry.alarmSlotId)
+        )
+
+        val targetDate = scheduledForDateFromAction.ifBlank {
+            entry.activeSession?.scheduledForDate.orEmpty()
+        }
+        if (targetDate.isBlank()) {
+            return AlarmTransitionResult(state, commands)
+        }
+
+        if (targetDate in entry.completedDates) {
+            if (entry.activeSession?.scheduledForDate == targetDate) {
+                if (entry.activeSession.snoozeTriggerAtMillis != null) {
+                    commands += AlarmCommand.CancelSnoozeAlarm(entry.taskId, entry.alarmSlotId)
+                }
+                val updatedMap = state.entries.toMutableMap()
+                updatedMap[taskId] = entry.copy(activeSession = null)
+                return AlarmTransitionResult(state.copy(entries = updatedMap), commands)
+            }
+            return AlarmTransitionResult(state, commands)
+        }
+
+        val currentSnoozeCount = if (entry.activeSession?.scheduledForDate == targetDate) {
+            entry.activeSession.snoozeCount
+        } else {
+            0
+        }
+        if (!canSnooze(currentSnoozeCount)) {
+            return AlarmTransitionResult(state, commands)
+        }
+
+        val nextSnoozeCount = currentSnoozeCount + 1
+        val snoozeTriggerAt = nowMillis + SNOOZE_DURATION_MILLIS
+        val updatedSession = ActiveAlertSession(
+            scheduledForDate = targetDate,
+            snoozeCount = nextSnoozeCount,
+            snoozeTriggerAtMillis = snoozeTriggerAt
+        )
+        commands += AlarmCommand.ScheduleSnoozeAlarm(
+            taskId = entry.taskId,
+            alarmSlotId = entry.alarmSlotId,
+            scheduledForDate = targetDate,
+            snoozeCount = nextSnoozeCount,
+            triggerAtMillis = snoozeTriggerAt
+        )
+
+        val updatedMap = state.entries.toMutableMap()
+        updatedMap[taskId] = entry.copy(activeSession = updatedSession)
+        return AlarmTransitionResult(state.copy(entries = updatedMap), commands)
+    }
+
+    /**
+     * Xử lý khi chuông hoãn 15 phút (`snoozeTriggerRequestCode`) nổ:
+     * - Phát lại thông báo với đúng scheduledForDate gốc và snoozeCount hiện tại (1 hoặc 2).
+     * - Không làm thay đổi nextRegularDate của ngày lặp kế tiếp.
+     */
+    fun onSnoozeAlarmTriggered(
+        state: DpAlarmStoreState,
+        taskId: String
+    ): AlarmTransitionResult {
+        val entry = state.entries[taskId] ?: return AlarmTransitionResult(state, emptyList())
+        val session = entry.activeSession ?: return AlarmTransitionResult(state, emptyList())
+        val snoozeTriggerAt = session.snoozeTriggerAtMillis
+            ?: return AlarmTransitionResult(state, emptyList())
+
+        val commands = mutableListOf<AlarmCommand>()
+        val updatedMap = state.entries.toMutableMap()
+
+        if (session.scheduledForDate in entry.completedDates) {
+            commands += AlarmCommand.CancelSnoozeAlarm(entry.taskId, entry.alarmSlotId)
+            updatedMap[taskId] = entry.copy(activeSession = null)
+            return AlarmTransitionResult(state.copy(entries = updatedMap), commands)
+        }
+
+        val activeDisplaySession = session.copy(snoozeTriggerAtMillis = null)
+        updatedMap[taskId] = entry.copy(activeSession = activeDisplaySession)
+        commands += AlarmCommand.ShowTaskNotification(
+            taskId = entry.taskId,
+            alarmSlotId = entry.alarmSlotId,
+            title = entry.title,
+            scheduledForDate = session.scheduledForDate,
+            reminderHour = entry.reminderHour,
+            reminderMinute = entry.reminderMinute,
+            snoozeCount = session.snoozeCount,
+            isCatchUp = false,
+            originalTriggerAtMillis = snoozeTriggerAt
+        )
+        return AlarmTransitionResult(state.copy(entries = updatedMap), commands)
+    }
+
+    /**
+     * Xử lý khi người dùng bấm nút "Xong" trên thông báo (kể cả khi máy chưa mở khóa Direct Boot,
+     * hoặc khi thông báo đã được hoãn qua nửa đêm sang ngày hôm sau):
+     * - Ghi hoàn thành cho đúng `scheduledForDate` đi kèm thông báo đó.
+     * - Đóng thông báo, hủy lịch hoãn (nếu có), giữ nguyên lịch định kỳ của ngày mới.
+     * - Lưu bền vững vào `pendingCompletions` trong DP Store để xả vào Room ngay khi mở khóa.
+     */
+    fun onDoneActionClicked(
+        state: DpAlarmStoreState,
+        taskId: String,
+        alarmSlotIdFromAction: Int,
+        scheduledForDateFromAction: String,
+        nowMillis: Long,
+        timeZone: TimeZone
+    ): AlarmTransitionResult {
+        val entry = state.entries[taskId]
+        val slotId = entry?.alarmSlotId ?: alarmSlotIdFromAction
+        val commands = mutableListOf<AlarmCommand>()
+        if (slotId > 0) {
+            commands += AlarmCommand.DismissTaskNotification(slotId)
+        }
+
+        val targetDate = scheduledForDateFromAction.ifBlank {
+            entry?.activeSession?.scheduledForDate.orEmpty()
+        }
+        if (targetDate.isBlank()) {
+            return AlarmTransitionResult(state, commands)
+        }
+
+        val updatedMap = state.entries.toMutableMap()
+        if (entry != null) {
+            val newCompleted = entry.completedDates + targetDate
+            var clearedSession = entry.activeSession
+            if (clearedSession?.scheduledForDate == targetDate) {
+                if (clearedSession.snoozeTriggerAtMillis != null) {
+                    commands += AlarmCommand.CancelSnoozeAlarm(entry.taskId, entry.alarmSlotId)
+                }
+                clearedSession = null
+            }
+
+            var updatedEntry = entry.copy(
+                activeSession = clearedSession,
+                completedDates = newCompleted
+            )
+
+            // Phòng trường hợp hy hữu lịch định kỳ vẫn đang trỏ vào targetDate
+            if (updatedEntry.nextRegularDate == targetDate) {
+                val parsedTarget = runCatching { LocalDate.parse(targetDate) }.getOrNull()
+                val nextOcc = AlarmTimeCalculator.findNextRegularOccurrence(
+                    reminderHour = updatedEntry.reminderHour,
+                    reminderMinute = updatedEntry.reminderMinute,
+                    repeatDaysMask = updatedEntry.repeatDaysMask,
+                    completedDates = newCompleted,
+                    nowMillis = nowMillis,
+                    timeZone = timeZone,
+                    strictlyAfterDate = parsedTarget
+                )
+                if (nextOcc != null) {
+                    updatedEntry = updatedEntry.copy(
+                        nextRegularDate = nextOcc.first.toString(),
+                        nextRegularTriggerAtMillis = nextOcc.second
+                    )
+                    commands += AlarmCommand.ScheduleRegularAlarm(
+                        taskId = updatedEntry.taskId,
+                        alarmSlotId = updatedEntry.alarmSlotId,
+                        triggerAtMillis = nextOcc.second
+                    )
+                } else {
+                    commands += AlarmCommand.CancelRegularAlarm(updatedEntry.taskId, updatedEntry.alarmSlotId)
+                }
+            }
+            updatedMap[taskId] = updatedEntry
+        }
+
+        val updatedPending = state.pendingCompletions
+            .filterNot { it.taskId == taskId && it.scheduledForDate == targetDate } +
+            PendingLockedCompletion(
+                taskId = taskId,
+                scheduledForDate = targetDate,
+                completedAtMillis = nowMillis
+            )
+
+        return AlarmTransitionResult(
+            newState = state.copy(
+                entries = updatedMap,
+                pendingCompletions = updatedPending
+            ),
+            commands = commands
+        )
+    }
+
     /**
      * Xử lý ngay khi chuông định kỳ (`regularTriggerRequestCode`) của một việc kêu:
      * 1. Đặt LUÔN lịch định kỳ cho ngày lặp kế tiếp (dù người dùng có bấm gì hay lờ thông báo).

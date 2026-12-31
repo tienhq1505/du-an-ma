@@ -5,7 +5,8 @@ import android.content.Context
 import android.content.Intent
 
 /**
- * Nhận broadcast tường minh từ AlarmManager.setAlarmClock cho từng đầu việc.
+ * Nhận broadcast tường minh từ AlarmManager.setAlarmClock cho cả lịch nhắc định kỳ
+ * (regularTriggerRequestCode) lẫn lịch hoãn 15 phút riêng biệt (snoozeTriggerRequestCode).
  * directBootAware="true" — không truy cập bộ nhớ cần mở khóa.
  */
 class AlarmReceiver : BroadcastReceiver() {
@@ -19,13 +20,8 @@ class AlarmReceiver : BroadcastReceiver() {
                 AlarmCoordinator.handleRegularAlarmBroadcast(context, taskId)
             }
             AlarmCoordinator.ACTION_TRIGGER_SNOOZE_ALARM -> {
-                snoozeHandler?.invoke(context, taskId)
+                AlarmCoordinator.handleSnoozeAlarmBroadcast(context, taskId)
             }
         }
-    }
-
-    companion object {
-        @Volatile
-        var snoozeHandler: ((Context, String) -> Unit)? = null
     }
 }
