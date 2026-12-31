@@ -73,6 +73,8 @@ class RoomTaskStorageGateway(
         dao.upsertMaterializedDays(entities)
 }
 
+data class DayItem(val task: TaskEntity, val log: TaskLogEntity)
+
 sealed interface CheckInResult {
     data object Updated : CheckInResult
     data class OutOfTrackingRange(val trackingStartDate: LocalDate, val today: LocalDate) : CheckInResult
@@ -374,6 +376,15 @@ class SinhLucRepository(
             materializedDays = materialized
         )
     }
+
+    suspend fun getDayItems(date: LocalDate): List<DayItem> {
+        val tasksById = storage.getAllTasksIncludingDeleted().associateBy { it.id }
+        return storage.getActiveLogsForDate(date.toString())
+            .mapNotNull { log -> tasksById[log.taskId]?.let { DayItem(it, log) } }
+            .sortedWith(compareBy({ it.task.sortOrder }, { it.task.createdAt }))
+    }
+
+    suspend fun getManageTasks(): List<TaskEntity> = storage.getNonDeletedTasks()
 
     private suspend fun seedDefaultsIfNeededInternal(today: LocalDate, nowMillis: Long) {
         if (!settings.hasSeededDefaultTasks()) {

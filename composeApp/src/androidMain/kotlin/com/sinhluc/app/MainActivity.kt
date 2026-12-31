@@ -16,6 +16,14 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
+import androidx.activity.viewModels
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import com.sinhluc.app.alarm.AlarmSyncManager
+import com.sinhluc.app.ui.MainViewModel
+import com.sinhluc.app.ui.SinhLucApp
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -24,15 +32,26 @@ import com.sinhluc.app.alarm.NotificationHelper
 import com.sinhluc.app.model.MissedAlarmInfo
 import com.sinhluc.app.model.OemAutostartGuide
 import com.sinhluc.app.model.Phase0PlatformController
-import com.sinhluc.app.model.ScheduleResult
 import com.sinhluc.app.model.SystemPermissionState
 import com.sinhluc.app.system.OemDeviceHelper
-import com.sinhluc.app.ui.Phase0Screen
 
 class MainActivity : ComponentActivity(), Phase0PlatformController {
 
     private var refreshTick by mutableIntStateOf(0)
     private var askedNotificationPermissionInSession = false
+
+    private val viewModel: MainViewModel by viewModels {
+        object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                val appCtx = applicationContext
+                val repo = AlarmSyncManager.buildRepository(appCtx)
+                return MainViewModel(repo) {
+                    withContext(Dispatchers.IO) { AlarmSyncManager.flushAndSyncAllIfUnlocked(appCtx) }
+                } as T
+            }
+        }
+    }
 
     private val requestNotificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
@@ -67,9 +86,10 @@ class MainActivity : ComponentActivity(), Phase0PlatformController {
         }
 
         setContent {
-            Phase0Screen(
+            SinhLucApp(
+                viewModel = viewModel,
                 controller = this,
-                externalRefreshKey = refreshTick
+                refreshKey = refreshTick
             )
         }
     }
@@ -79,6 +99,8 @@ class MainActivity : ComponentActivity(), Phase0PlatformController {
         AlarmCoordinator.rescheduleOrCatchUp(this)
         super.onResume()
         refreshTick++
+        // Xả hàng đợi Direct Boot vào Room, đồng bộ báo thức rồi làm mới màn hình
+        viewModel.refreshAfterSync()
     }
 
     override fun readState(): SystemPermissionState {
@@ -101,11 +123,6 @@ class MainActivity : ComponentActivity(), Phase0PlatformController {
         val powerManager = getSystemService(PowerManager::class.java)
         val batteryIgnored = powerManager?.isIgnoringBatteryOptimizations(packageName) == true
 
-        val storedMillis = AlarmCoordinator.readSnapshot(this)
-            .entries.values
-            .minOfOrNull { it.nextRegularTriggerAtMillis }
-        val formattedTime = storedMillis?.let { NotificationHelper.formatTimeHhMmSs(it) }
-
         val missedAlarm = AlarmCoordinator.getMissedAlarms(this).lastOrNull()?.let { stored ->
             MissedAlarmInfo(
                 scheduledTimeFormatted = "${stored.taskTitle} • ${NotificationHelper.formatTimeWithDate(stored.triggerAtMillis)}",
@@ -124,29 +141,8 @@ class MainActivity : ComponentActivity(), Phase0PlatformController {
             exactAlarmGranted = exactAlarmGranted,
             isApi31Or32 = sdk in Build.VERSION_CODES.S..Build.VERSION_CODES.S_V2,
             batteryOptimizationIgnored = batteryIgnored,
-            scheduledTriggerAtMillis = storedMillis,
-            scheduledTimeFormatted = formattedTime,
             missedAlarm = missedAlarm
         )
-    }
-
-    override fun scheduleAfterMinutes(minutes: Int): ScheduleResult {
-        if (minutes <= 0 || minutes > 10_080) {
-            return ScheduleResult.InvalidInput("Số phút phải nằm trong khoảng từ 1 đến 10080.")
-        }
-        if (!AlarmCoordinator.canScheduleExactAlarms(this)) {
-            return ScheduleResult.MissingExactAlarmPermission
-        }
-        val triggerAtMillis = System.currentTimeMillis() + minutes * 60_000L
-        val formatted = NotificationHelper.formatTimeHhMmSs(triggerAtMillis)
-        return ScheduleResult.Scheduled(
-            formattedTime = formatted,
-            triggerAtMillis = triggerAtMillis
-        )
-    }
-
-    override fun cancelScheduledAlarm() {
-        // Sẽ được thay hoàn toàn bởi màn Hôm nay ở Bước 4
     }
 
     override fun clearMissedAlarm() {

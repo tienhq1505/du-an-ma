@@ -23,6 +23,7 @@ kotlin {
             implementation(compose.preview)
             implementation(libs.androidx.activity.compose)
             implementation(libs.androidx.core.ktx)
+            implementation(libs.kotlinx.coroutines.android)
         }
         commonMain.dependencies {
             implementation(compose.runtime)
@@ -70,8 +71,8 @@ android {
         applicationId = "com.sinhluc.app"
         minSdk = 28
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.1.1-phase0"
+        versionCode = 3
+        versionName = "0.2.0-phase1-b4"
     }
 
     signingConfigs {

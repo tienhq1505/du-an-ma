@@ -34,22 +34,11 @@ data class SystemPermissionState(
     val exactAlarmGranted: Boolean,
     val isApi31Or32: Boolean,
     val batteryOptimizationIgnored: Boolean,
-    val scheduledTriggerAtMillis: Long?,
-    val scheduledTimeFormatted: String?,
     val missedAlarm: MissedAlarmInfo?
 )
 
-sealed interface ScheduleResult {
-    data class Scheduled(val formattedTime: String, val triggerAtMillis: Long) : ScheduleResult
-    data object MissingExactAlarmPermission : ScheduleResult
-    data class InvalidInput(val message: String) : ScheduleResult
-    data class Failed(val message: String) : ScheduleResult
-}
-
 interface Phase0PlatformController {
     fun readState(): SystemPermissionState
-    fun scheduleAfterMinutes(minutes: Int): ScheduleResult
-    fun cancelScheduledAlarm()
     fun clearMissedAlarm()
     fun requestNotificationPermissionOrOpenSettings()
     fun openNotificationSettings()
