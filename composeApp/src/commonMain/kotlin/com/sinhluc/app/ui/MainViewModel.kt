@@ -2,6 +2,10 @@ package com.sinhluc.app.ui
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.sinhluc.app.data.backup.AutoBackupMeta
+import com.sinhluc.app.data.backup.FullBackupPreview
+import com.sinhluc.app.data.backup.ValidationOutcome
+import com.sinhluc.app.data.backup.WebImportPreview
 import com.sinhluc.app.data.db.TaskEntity
 import com.sinhluc.app.data.domain.CalendarMonthData
 import com.sinhluc.app.data.domain.DayEvaluation
@@ -34,7 +38,12 @@ data class MainUiState(
     val calendarMonth: CalendarMonthData? = null,
     val selectedCalendarDay: SelectedCalendarDayState? = null,
     val manageTasks: List<TaskEntity> = emptyList(),
+    val autoBackups: List<AutoBackupMeta> = emptyList(),
+    val pendingFullRestorePreview: FullBackupPreview? = null,
+    val pendingWebImportPreview: WebImportPreview? = null,
+    val isBusyBackupAction: Boolean = false,
     val message: String? = null,
+    val isErrorMessage: Boolean = false,
     val loadTick: Int = 0
 )
 
@@ -69,12 +78,16 @@ class MainViewModel(
     fun refreshAfterSync() {
         viewModelScope.launch {
             runCatching { syncAll() }
-            load(null)
+            load(null, isError = false)
         }
     }
 
     fun dismissMessage() {
-        _state.value = _state.value.copy(message = null)
+        _state.value = _state.value.copy(message = null, isErrorMessage = false)
+    }
+
+    fun showInfoMessage(msg: String, isError: Boolean = false) {
+        _state.value = _state.value.copy(message = msg, isErrorMessage = isError)
     }
 
     /** Tích / bỏ tích trên màn Hôm nay. */
@@ -101,16 +114,16 @@ class MainViewModel(
                     nowMillis = c.nowMillis
                 )
             }
-            val msg = when {
-                result.isFailure -> "Không lưu được: ${result.exceptionOrNull()?.message}"
-                result.getOrNull() is CheckInResult.Updated -> null
+            val (msg, err) = when {
+                result.isFailure -> "Không lưu được: ${result.exceptionOrNull()?.message}" to true
+                result.getOrNull() is CheckInResult.Updated -> null to false
                 result.getOrNull() is CheckInResult.OutOfTrackingRange -> {
                     val range = result.getOrNull() as CheckInResult.OutOfTrackingRange
-                    "Chỉ được tích từ ${formatDateVi(range.trackingStartDate)} đến ${formatDateVi(range.today)}."
+                    "Chỉ được tích từ ${formatDateVi(range.trackingStartDate)} đến ${formatDateVi(range.today)}." to true
                 }
-                else -> "Không tìm thấy dòng việc của ngày này."
+                else -> "Không tìm thấy dòng việc của ngày này." to true
             }
-            load(msg)
+            load(msg, isError = err)
         }
     }
 
@@ -119,7 +132,7 @@ class MainViewModel(
             val c = clock()
             val activeMonth = currentYearMonth ?: YearMonthKey.fromDate(c.today)
             currentYearMonth = if (previous) activeMonth.previousMonth() else activeMonth.nextMonth()
-            load(null)
+            load(null, isError = false)
         }
     }
 
@@ -127,7 +140,7 @@ class MainViewModel(
         viewModelScope.launch {
             val c = clock()
             currentYearMonth = YearMonthKey.fromDate(c.today)
-            load(null)
+            load(null, isError = false)
         }
     }
 
@@ -142,11 +155,11 @@ class MainViewModel(
                 } else {
                     "Ngày ${formatDateVi(date)} nằm trước ngày bắt đầu theo dõi (${formatDateVi(startDate)})."
                 }
-                _state.value = _state.value.copy(message = reason)
+                _state.value = _state.value.copy(message = reason, isErrorMessage = true)
                 return@launch
             }
             selectedCalendarDate = date
-            load(null)
+            load(null, isError = false)
         }
     }
 
@@ -186,7 +199,11 @@ class MainViewModel(
                     )
                 }
             }
-            load(if (r.isFailure) "Không lưu được: ${r.exceptionOrNull()?.message}" else "Đã lưu việc.")
+            if (r.isFailure) {
+                load("Không lưu được: ${r.exceptionOrNull()?.message}", isError = true)
+            } else {
+                load("Đã lưu việc.", isError = false)
+            }
         }
     }
 
@@ -194,7 +211,7 @@ class MainViewModel(
         viewModelScope.launch {
             val c = clock()
             runCatching { repo.setTaskEnabled(taskId, enabled, c.today, c.nowMillis) }
-            load(null)
+            load(null, isError = false)
         }
     }
 
@@ -202,7 +219,7 @@ class MainViewModel(
         viewModelScope.launch {
             val c = clock()
             runCatching { repo.softDeleteTask(taskId, c.today, c.nowMillis) }
-            load("Đã xóa việc (lịch sử cũ vẫn được giữ).")
+            load("Đã xóa việc (lịch sử cũ vẫn được giữ).", isError = false)
         }
     }
 
@@ -210,17 +227,169 @@ class MainViewModel(
         viewModelScope.launch {
             val c = clock()
             runCatching { repo.moveTaskOrder(taskId, up, c.today, c.nowMillis) }
-            load(null)
+            load(null, isError = false)
         }
     }
 
-    private suspend fun load(message: String?) {
+    // =========================================================================
+    // Bước 6: Sao lưu / Khôi phục JSON & Nhập dữ liệu từ bản web
+    // =========================================================================
+
+    fun prepareFullBackupExport(onReady: (suggestedFileName: String, jsonContent: String) -> Unit) {
+        viewModelScope.launch {
+            val c = clock()
+            _state.value = _state.value.copy(isBusyBackupAction = true)
+            val res = runCatching {
+                val json = repo.exportFullBackupJson(c.today, c.nowMillis)
+                "sinhluc-backup-${c.today}.json" to json
+            }
+            _state.value = _state.value.copy(isBusyBackupAction = false)
+            res.fold(
+                onSuccess = { (name, json) -> onReady(name, json) },
+                onFailure = { e ->
+                    showInfoMessage("Không thể tạo nội dung sao lưu: ${e.message}", isError = true)
+                }
+            )
+        }
+    }
+
+    fun prepareAutoBackupExport(
+        fileName: String,
+        onReady: (suggestedFileName: String, jsonContent: String) -> Unit
+    ) {
+        viewModelScope.launch {
+            val json = repo.readAutoBackupJson(fileName)
+            if (json == null) {
+                showInfoMessage("Không đọc được file tự sao lưu $fileName.", isError = true)
+            } else {
+                onReady(fileName, json)
+            }
+        }
+    }
+
+    fun onFullBackupJsonProvided(rawJson: String) {
+        val c = clock()
+        when (val check = repo.previewFullBackupRestore(rawJson, c.today)) {
+            is ValidationOutcome.Invalid -> {
+                _state.value = _state.value.copy(
+                    pendingFullRestorePreview = null,
+                    message = "File sao lưu không hợp lệ (dữ liệu hiện tại được giữ nguyên): ${check.reasonVi}",
+                    isErrorMessage = true
+                )
+            }
+            is ValidationOutcome.Valid -> {
+                _state.value = _state.value.copy(
+                    pendingFullRestorePreview = check.value,
+                    message = null,
+                    isErrorMessage = false
+                )
+            }
+        }
+    }
+
+    fun requestPreviewAutoBackupRestore(fileName: String) {
+        viewModelScope.launch {
+            val json = repo.readAutoBackupJson(fileName)
+            if (json == null) {
+                showInfoMessage("Không tìm thấy bản tự sao lưu $fileName.", isError = true)
+                return@launch
+            }
+            onFullBackupJsonProvided(json)
+        }
+    }
+
+    fun dismissFullRestorePreview() {
+        _state.value = _state.value.copy(pendingFullRestorePreview = null)
+    }
+
+    fun confirmFullBackupRestore() {
+        val preview = _state.value.pendingFullRestorePreview ?: return
+        viewModelScope.launch {
+            val c = clock()
+            _state.value = _state.value.copy(
+                isBusyBackupAction = true,
+                pendingFullRestorePreview = null
+            )
+            val res = runCatching {
+                repo.executeFullBackupRestore(preview, c.today, c.nowMillis)
+            }
+            _state.value = _state.value.copy(isBusyBackupAction = false)
+            res.fold(
+                onSuccess = { autoMeta ->
+                    currentYearMonth = YearMonthKey.fromDate(c.today)
+                    val backupNote = autoMeta?.fileName?.let { " (đã tự sao lưu bản cũ: $it)" }.orEmpty()
+                    load("Đã khôi phục dữ liệu sao lưu thành công$backupNote.", isError = false)
+                },
+                onFailure = { e ->
+                    load("Khôi phục thất bại, dữ liệu cũ được giữ nguyên: ${e.message}", isError = true)
+                }
+            )
+        }
+    }
+
+    fun onWebImportJsonProvided(rawJson: String) {
+        viewModelScope.launch {
+            val c = clock()
+            when (val check = repo.previewWebJsonImport(rawJson, c.today, c.nowMillis)) {
+                is ValidationOutcome.Invalid -> {
+                    _state.value = _state.value.copy(
+                        pendingWebImportPreview = null,
+                        message = "Dữ liệu bản web không hợp lệ (chưa thay đổi gì): ${check.reasonVi}",
+                        isErrorMessage = true
+                    )
+                }
+                is ValidationOutcome.Valid -> {
+                    _state.value = _state.value.copy(
+                        pendingWebImportPreview = check.value,
+                        message = null,
+                        isErrorMessage = false
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissWebImportPreview() {
+        _state.value = _state.value.copy(pendingWebImportPreview = null)
+    }
+
+    fun confirmWebImport(onSuccessClearInput: () -> Unit = {}) {
+        val preview = _state.value.pendingWebImportPreview ?: return
+        viewModelScope.launch {
+            val c = clock()
+            _state.value = _state.value.copy(
+                isBusyBackupAction = true,
+                pendingWebImportPreview = null
+            )
+            val res = runCatching {
+                repo.executeWebJsonImport(preview, c.today, c.nowMillis)
+            }
+            _state.value = _state.value.copy(isBusyBackupAction = false)
+            res.fold(
+                onSuccess = { autoMeta ->
+                    onSuccessClearInput()
+                    currentYearMonth = YearMonthKey.fromDate(c.today)
+                    val backupNote = autoMeta?.fileName?.let { " (đã tự sao lưu bản cũ: $it)" }.orEmpty()
+                    load(
+                        "Đã nhập ${preview.daysInFileCount} ngày từ bản web và chốt đủ khoảng theo dõi$backupNote.",
+                        isError = false
+                    )
+                },
+                onFailure = { e ->
+                    load("Nhập dữ liệu thất bại, dữ liệu cũ được giữ nguyên: ${e.message}", isError = true)
+                }
+            )
+        }
+    }
+
+    private suspend fun load(message: String?, isError: Boolean) {
         val c = clock()
         val next = runCatching {
             repo.ensureInitialized(c.today, c.nowMillis)
             val ym = currentYearMonth ?: YearMonthKey.fromDate(c.today).also { currentYearMonth = it }
             val summary = repo.getProgressSummary(c.today, c.nowMillis)
             val calendarData = repo.getCalendarMonthData(ym, c.today, c.nowMillis)
+            val autoBackups = repo.listAutoBackups()
 
             val selectedState = selectedCalendarDate?.let { selDate ->
                 val eval = repo.getDayEvaluation(selDate, c.today, c.nowMillis)
@@ -244,11 +413,20 @@ class MainViewModel(
                 calendarMonth = calendarData,
                 selectedCalendarDay = selectedState,
                 manageTasks = repo.getManageTasks(),
+                autoBackups = autoBackups,
+                pendingFullRestorePreview = _state.value.pendingFullRestorePreview,
+                pendingWebImportPreview = _state.value.pendingWebImportPreview,
+                isBusyBackupAction = _state.value.isBusyBackupAction,
                 message = message,
+                isErrorMessage = isError,
                 loadTick = _state.value.loadTick + 1
             )
         }.getOrElse {
-            _state.value.copy(loading = false, message = "Lỗi đọc dữ liệu: ${it.message}")
+            _state.value.copy(
+                loading = false,
+                message = "Lỗi đọc dữ liệu: ${it.message}",
+                isErrorMessage = true
+            )
         }
         _state.value = next
     }

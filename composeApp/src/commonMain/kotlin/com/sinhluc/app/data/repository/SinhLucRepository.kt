@@ -2,6 +2,14 @@ package com.sinhluc.app.data.repository
 
 import androidx.room.immediateTransaction
 import androidx.room.useWriterConnection
+import com.sinhluc.app.data.backup.AutoBackupGateway
+import com.sinhluc.app.data.backup.AutoBackupMeta
+import com.sinhluc.app.data.backup.BackupJsonCodec
+import com.sinhluc.app.data.backup.FullBackupPayload
+import com.sinhluc.app.data.backup.FullBackupPreview
+import com.sinhluc.app.data.backup.ValidationOutcome
+import com.sinhluc.app.data.backup.WebImportPreview
+import com.sinhluc.app.data.backup.WebTaskMatchPlan
 import com.sinhluc.app.data.db.MaterializedDayEntity
 import com.sinhluc.app.data.db.SinhLucDao
 import com.sinhluc.app.data.db.SinhLucDatabase
@@ -40,6 +48,9 @@ interface TaskStorageGateway {
     suspend fun getMaterializedDay(date: String): MaterializedDayEntity?
     suspend fun upsertMaterializedDay(entity: MaterializedDayEntity)
     suspend fun upsertMaterializedDays(entities: List<MaterializedDayEntity>)
+    suspend fun deleteAllLogs()
+    suspend fun deleteAllMaterializedDays()
+    suspend fun deleteAllTasks()
 }
 
 class RoomTaskStorageGateway(
@@ -74,6 +85,9 @@ class RoomTaskStorageGateway(
     override suspend fun upsertMaterializedDay(entity: MaterializedDayEntity) = dao.upsertMaterializedDay(entity)
     override suspend fun upsertMaterializedDays(entities: List<MaterializedDayEntity>) =
         dao.upsertMaterializedDays(entities)
+    override suspend fun deleteAllLogs() = dao.deleteAllLogs()
+    override suspend fun deleteAllMaterializedDays() = dao.deleteAllMaterializedDays()
+    override suspend fun deleteAllTasks() = dao.deleteAllTasks()
 }
 
 data class DayItem(val task: TaskEntity, val log: TaskLogEntity)
@@ -94,6 +108,7 @@ sealed interface CheckInResult {
 class SinhLucRepository(
     private val storage: TaskStorageGateway,
     private val settings: SettingsGateway,
+    private val autoBackupGateway: AutoBackupGateway? = null,
     private val onAfterMutationSyncAlarms: (suspend () -> Unit)? = null
 ) {
 
@@ -567,5 +582,364 @@ class SinhLucRepository(
                 updatedAt = nowMillis
             )
         )
+    }
+
+    // =========================================================================
+    // Bước 6: Sao lưu & Khôi phục JSON, Nhập dữ liệu từ bản web, Tự sao lưu
+    // =========================================================================
+
+    suspend fun exportFullBackupJson(today: LocalDate, nowMillis: Long): String {
+        ensureInitialized(today, nowMillis)
+        return buildSnapshotJsonWithoutInit(today, nowMillis)
+    }
+
+    private suspend fun buildSnapshotJsonWithoutInit(today: LocalDate, nowMillis: Long): String {
+        val startDate = settings.getTrackingStartDate() ?: today
+        val tasks = storage.getAllTasksIncludingDeleted()
+        val logs = storage.getAllLogsIncludingDeleted()
+        val materialized = storage.getAllMaterializedDays()
+        val payload = FullBackupPayload(
+            exportedAtMillis = nowMillis,
+            trackingStartDate = startDate.toString(),
+            tasks = tasks,
+            taskLogs = logs,
+            materializedDays = materialized
+        )
+        return BackupJsonCodec.encodeFullBackup(payload)
+    }
+
+    /**
+     * Kiểm tra toàn bộ file sao lưu JSON trước khi ghi (không thay đổi bất kỳ dữ liệu nào).
+     */
+    fun previewFullBackupRestore(
+        rawJson: String,
+        today: LocalDate
+    ): ValidationOutcome<FullBackupPreview> {
+        return BackupJsonCodec.validateFullBackup(rawJson, today)
+    }
+
+    /**
+     * Khôi phục dữ liệu từ bản sao lưu đã xem trước:
+     * 1. Tự động sao lưu toàn bộ dữ liệu hiện tại trước khi ghi (nếu tự sao lưu lỗi thì dừng ngay).
+     * 2. Ghi khôi phục toàn bộ bảng trong MỘT transaction nguyên tử.
+     * 3. Cập nhật trackingStartDate và đồng bộ lại hệ thống báo thức.
+     */
+    suspend fun executeFullBackupRestore(
+        preview: FullBackupPreview,
+        today: LocalDate,
+        nowMillis: Long
+    ): AutoBackupMeta? {
+        // Kiểm tra lại lần cuối phòng dữ liệu preview không khớp ngày hiện tại
+        if (preview.parsedTrackingStartDate > today) {
+            throw IllegalArgumentException("Ngày bắt đầu theo dõi không hợp lệ so với hôm nay.")
+        }
+
+        // Bước 1: Tự sao lưu dữ liệu hiện tại trước khi khôi phục
+        val autoMeta = saveAutoBackupIfHasData(today, nowMillis)
+
+        // Bước 2: Khôi phục toàn bộ trong MỘT transaction duy nhất
+        val targetStartDate = preview.parsedTrackingStartDate
+        storage.runInTransaction {
+            storage.deleteAllLogs()
+            storage.deleteAllMaterializedDays()
+            storage.deleteAllTasks()
+
+            storage.upsertTasks(preview.payload.tasks)
+            if (preview.payload.taskLogs.isNotEmpty()) {
+                storage.upsertLogs(preview.payload.taskLogs)
+            }
+            if (preview.payload.materializedDays.isNotEmpty()) {
+                storage.upsertMaterializedDays(preview.payload.materializedDays)
+            }
+
+            materializeRangeWithStartDateInternal(
+                startDate = targetStartDate,
+                upToDate = today,
+                nowMillis = nowMillis
+            )
+        }
+
+        // Bước 3: Chỉ cập nhật DataStore & báo thức sau khi transaction SQLite thành công
+        settings.setTrackingStartDate(targetStartDate)
+        settings.setHasSeededDefaultTasks(true)
+        onAfterMutationSyncAlarms?.invoke()
+        return autoMeta
+    }
+
+    /**
+     * Kiểm tra toàn bộ file JSON từ bản web trước khi ghi (file lỗi thì không thay đổi gì trong DB).
+     * Trả về bản xem trước kết quả khớp 4 tên việc và thống kê khoảng ngày.
+     */
+    suspend fun previewWebJsonImport(
+        rawJson: String,
+        today: LocalDate,
+        nowMillis: Long
+    ): ValidationOutcome<WebImportPreview> {
+        val validated = when (val check = BackupJsonCodec.validateWebImportJson(rawJson, today)) {
+            is ValidationOutcome.Invalid -> return check
+            is ValidationOutcome.Valid -> check.value
+        }
+
+        // Chỉ khi file hoàn toàn hợp lệ mới đọc danh sách việc hiện có để lập bản xem trước khớp tên
+        val currentTasks = storage.getNonDeletedTasks()
+        val effectiveExistingTasks = if (currentTasks.isEmpty() && !settings.hasSeededDefaultTasks()) {
+            DefaultTasks.specs.map { spec ->
+                TaskEntity(
+                    id = "preview-default-${spec.sortOrder}",
+                    alarmSlotId = spec.alarmSlotId,
+                    name = spec.name,
+                    category = TaskCategory.HEALTH.code,
+                    reminderHour = spec.hour,
+                    reminderMinute = spec.minute,
+                    repeatDaysMask = RepeatDays.EVERY_DAY,
+                    isEnabled = true,
+                    sortOrder = spec.sortOrder,
+                    createdAt = nowMillis,
+                    updatedAt = nowMillis,
+                    deletedAt = null
+                )
+            }
+        } else {
+            currentTasks
+        }
+
+        val activeLogDates = storage.getAllActiveLogs().map { it.date }.toSet()
+        val currentStart = settings.getTrackingStartDate() ?: today
+
+        val preview = BackupJsonCodec.buildWebImportPreview(
+            validated = validated,
+            existingNonDeletedTasks = effectiveExistingTasks,
+            existingActiveLogDates = activeLogDates,
+            currentTrackingStartDate = currentStart,
+            today = today
+        )
+        return ValidationOutcome.Valid(preview)
+    }
+
+    /**
+     * Thực thi nhập dữ liệu từ bản web sau khi người dùng đã xem trước và xác nhận:
+     * 1. Tự sao lưu dữ liệu hiện tại trước khi nhập.
+     * 2. Chạy toàn bộ khớp/đổi tên/tạo việc và tạo đủ dòng cho MỌI NGÀY trong khoảng `minDate..today`
+     *    bên trong MỘT transaction nguyên tử.
+     */
+    suspend fun executeWebJsonImport(
+        preview: WebImportPreview,
+        today: LocalDate,
+        nowMillis: Long
+    ): AutoBackupMeta? {
+        if (preview.payload.maxDate > today) {
+            throw IllegalArgumentException("Dữ liệu bản web chứa ngày ở tương lai.")
+        }
+
+        // Bước 1: Tự sao lưu hiện trạng trước khi nhập
+        val autoMeta = saveAutoBackupIfHasData(today, nowMillis)
+
+        // Bước 2: Chạy toàn bộ trong MỘT transaction duy nhất
+        val finalStartDate = storage.runInTransaction {
+            seedDefaultsIfNeededInternal(today, nowMillis)
+            val oldStart = settings.getTrackingStartDate() ?: today
+            materializeRangeWithStartDateInternal(oldStart, today, nowMillis)
+
+            // Tái tính khớp trên các bản ghi thật trong transaction (phòng trường hợp preview lúc chưa seed)
+            val realTasks = storage.getNonDeletedTasks()
+            val realPlans = BackupJsonCodec.buildWebImportPreview(
+                validated = preview.payload,
+                existingNonDeletedTasks = realTasks,
+                existingActiveLogDates = emptySet(),
+                currentTrackingStartDate = oldStart,
+                today = today
+            ).matchPlans
+
+            var nextSlot = (storage.getMaxAlarmSlotId() ?: (DefaultTasks.FIRST_ALARM_SLOT_ID - 1)) + 1
+            var nextSort = (storage.getMaxSortOrder() ?: -1) + 1
+
+            val resolvedTasks = realPlans.map { plan ->
+                when (plan) {
+                    is WebTaskMatchPlan.MatchExisting -> {
+                        val t = storage.getTaskById(plan.existingTaskId)
+                            ?: error("Không tìm thấy việc đã khớp ${plan.existingTaskId}")
+                        if (!t.isEnabled) {
+                            val reEnabled = t.copy(isEnabled = true, updatedAt = nowMillis)
+                            storage.upsertTask(reEnabled)
+                            reEnabled
+                        } else {
+                            t
+                        }
+                    }
+                    is WebTaskMatchPlan.RenameDefault -> {
+                        val t = storage.getTaskById(plan.existingTaskId)
+                            ?: error("Không tìm thấy việc mặc định ${plan.existingTaskId}")
+                        val renamed = t.copy(
+                            name = plan.webName.trim(),
+                            isEnabled = true,
+                            updatedAt = nowMillis
+                        )
+                        storage.upsertTask(renamed)
+                        renamed
+                    }
+                    is WebTaskMatchPlan.CreateNew -> {
+                        val created = TaskEntity(
+                            id = generateUuid(),
+                            alarmSlotId = nextSlot++,
+                            name = plan.webName.trim(),
+                            category = TaskCategory.HEALTH.code,
+                            reminderHour = plan.reminderHour,
+                            reminderMinute = plan.reminderMinute,
+                            repeatDaysMask = RepeatDays.EVERY_DAY,
+                            isEnabled = true,
+                            sortOrder = nextSort++,
+                            createdAt = nowMillis,
+                            updatedAt = nowMillis,
+                            deletedAt = null
+                        )
+                        storage.upsertTask(created)
+                        created
+                    }
+                }
+            }
+
+            val newStart = minOf(oldStart, preview.payload.minDate)
+
+            // Điền đủ dòng TaskLog cho MỌI NGÀY liên tục từ newStart đến today
+            var cursor = newStart
+            while (cursor <= today) {
+                val dateStr = cursor.toString()
+                val importedFlags = preview.payload.days[cursor]
+                if (importedFlags != null) {
+                    for (idx in 0 until 4) {
+                        val task = resolvedTasks[idx]
+                        val done = importedFlags[idx]
+                        val existing = storage.getLogIncludingDeleted(task.id, dateStr)
+                        if (existing != null) {
+                            storage.upsertLog(
+                                existing.copy(
+                                    isCompleted = done,
+                                    completedAt = if (done) (existing.completedAt ?: nowMillis) else null,
+                                    updatedAt = nowMillis,
+                                    deletedAt = null
+                                )
+                            )
+                        } else {
+                            storage.upsertLog(
+                                TaskLogEntity(
+                                    id = generateUuid(),
+                                    taskId = task.id,
+                                    date = dateStr,
+                                    isCompleted = done,
+                                    completedAt = if (done) nowMillis else null,
+                                    updatedAt = nowMillis,
+                                    deletedAt = null
+                                )
+                            )
+                        }
+                    }
+                } else {
+                    // Ngày khuyết trong file nhập -> tạo đủ dòng 0 việc xong (isCompleted = false)
+                    for (idx in 0 until 4) {
+                        val task = resolvedTasks[idx]
+                        if (RepeatDays.isScheduledOn(task.repeatDaysMask, cursor)) {
+                            val existing = storage.getLogIncludingDeleted(task.id, dateStr)
+                            if (existing == null) {
+                                storage.upsertLog(
+                                    TaskLogEntity(
+                                        id = generateUuid(),
+                                        taskId = task.id,
+                                        date = dateStr,
+                                        isCompleted = false,
+                                        completedAt = null,
+                                        updatedAt = nowMillis,
+                                        deletedAt = null
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val activeCount = storage.getActiveLogsForDate(dateStr).size
+                storage.upsertMaterializedDay(
+                    MaterializedDayEntity(
+                        date = dateStr,
+                        scheduledCount = activeCount,
+                        updatedAt = nowMillis
+                    )
+                )
+                cursor = cursor.plus(1, DateTimeUnit.DAY)
+            }
+
+            newStart
+        }
+
+        settings.setTrackingStartDate(finalStartDate)
+        settings.setHasSeededDefaultTasks(true)
+        onAfterMutationSyncAlarms?.invoke()
+        return autoMeta
+    }
+
+    suspend fun listAutoBackups(): List<AutoBackupMeta> {
+        return autoBackupGateway?.listAutoBackups().orEmpty()
+    }
+
+    suspend fun readAutoBackupJson(fileName: String): String? {
+        return autoBackupGateway?.readAutoBackup(fileName)
+    }
+
+    private suspend fun saveAutoBackupIfHasData(
+        today: LocalDate,
+        nowMillis: Long
+    ): AutoBackupMeta? {
+        val gateway = autoBackupGateway ?: return null
+        val existingTasks = storage.getAllTasksIncludingDeleted()
+        if (existingTasks.isEmpty()) {
+            // Chưa có dữ liệu nào trước đó -> khởi tạo mặc định trước hoặc tạo snapshot rỗng hợp lệ
+            ensureInitialized(today, nowMillis)
+        }
+        val jsonSnapshot = buildSnapshotJsonWithoutInit(today, nowMillis)
+        return gateway.saveAutoBackup(jsonSnapshot, nowMillis)
+    }
+
+    private suspend fun materializeRangeWithStartDateInternal(
+        startDate: LocalDate,
+        upToDate: LocalDate,
+        nowMillis: Long
+    ) {
+        if (upToDate < startDate) return
+        val materializedMap = storage.getAllMaterializedDays().associateBy { it.date }
+        val activeTasks = storage.getNonDeletedTasks().filter { it.isEnabled }
+
+        var cursor = startDate
+        while (cursor <= upToDate) {
+            val dateStr = cursor.toString()
+            if (!materializedMap.containsKey(dateStr)) {
+                val scheduledTasks = activeTasks.filter { task ->
+                    RepeatDays.isScheduledOn(task.repeatDaysMask, cursor)
+                }
+                for (task in scheduledTasks) {
+                    val existingLog = storage.getLogIncludingDeleted(task.id, dateStr)
+                    if (existingLog == null) {
+                        storage.upsertLog(
+                            TaskLogEntity(
+                                id = generateUuid(),
+                                taskId = task.id,
+                                date = dateStr,
+                                isCompleted = false,
+                                completedAt = null,
+                                updatedAt = nowMillis,
+                                deletedAt = null
+                            )
+                        )
+                    }
+                }
+                val activeCount = storage.getActiveLogsForDate(dateStr).size
+                storage.upsertMaterializedDay(
+                    MaterializedDayEntity(
+                        date = dateStr,
+                        scheduledCount = activeCount,
+                        updatedAt = nowMillis
+                    )
+                )
+            }
+            cursor = cursor.plus(1, DateTimeUnit.DAY)
+        }
     }
 }

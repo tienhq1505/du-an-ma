@@ -78,4 +78,13 @@ interface SinhLucDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertMaterializedDays(entities: List<MaterializedDayEntity>)
+
+    @Query("DELETE FROM task_logs")
+    suspend fun deleteAllLogs()
+
+    @Query("DELETE FROM materialized_days")
+    suspend fun deleteAllMaterializedDays()
+
+    @Query("DELETE FROM tasks")
+    suspend fun deleteAllTasks()
 }

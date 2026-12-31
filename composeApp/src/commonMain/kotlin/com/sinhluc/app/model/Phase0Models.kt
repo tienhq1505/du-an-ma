@@ -47,4 +47,12 @@ interface Phase0PlatformController {
     fun openBatteryOptimizationListSettings()
     fun openAutostartOrAppSettings()
     fun getAllGuides(): List<OemAutostartGuide>
+    fun saveJsonToUserFile(
+        suggestedFileName: String,
+        jsonContent: String,
+        onFinished: (Result<String>) -> Unit
+    )
+    fun pickJsonFromUserFile(
+        onLoaded: (Result<String>) -> Unit
+    )
 }

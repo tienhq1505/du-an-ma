@@ -3,6 +3,7 @@ package com.sinhluc.app.alarm
 import android.content.Context
 import android.os.UserManager
 import com.sinhluc.app.data.AndroidDataProviders
+import com.sinhluc.app.data.AndroidFileAutoBackupGateway
 import com.sinhluc.app.data.alarm.PendingCompletionFlusher
 import com.sinhluc.app.data.alarm.PendingCompletionQueuePort
 import com.sinhluc.app.data.alarm.PendingLockedCompletion
@@ -39,6 +40,7 @@ object AlarmSyncManager {
         return SinhLucRepository(
             storage = RoomTaskStorageGateway(db),
             settings = settings,
+            autoBackupGateway = AndroidFileAutoBackupGateway(appContext),
             onAfterMutationSyncAlarms = {
                 syncRoomToDeviceProtectedOnly(appContext)
             }

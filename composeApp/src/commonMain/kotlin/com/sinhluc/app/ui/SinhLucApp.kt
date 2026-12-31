@@ -68,7 +68,8 @@ fun SinhLucApp(
                     NavigationBarItem(selected = tab == 0, onClick = { tab = 0 }, icon = { Text("☑") }, label = { Text("Hôm nay") })
                     NavigationBarItem(selected = tab == 1, onClick = { tab = 1 }, icon = { Text("📅") }, label = { Text("Lịch") })
                     NavigationBarItem(selected = tab == 2, onClick = { tab = 2 }, icon = { Text("✎") }, label = { Text("Việc") })
-                    NavigationBarItem(selected = tab == 3, onClick = { tab = 3 }, icon = { Text("⚙") }, label = { Text("Hệ thống") })
+                    NavigationBarItem(selected = tab == 3, onClick = { tab = 3 }, icon = { Text("💾") }, label = { Text("Sao lưu") })
+                    NavigationBarItem(selected = tab == 4, onClick = { tab = 4 }, icon = { Text("⚙") }, label = { Text("Hệ thống") })
                 }
             }
         ) { padding ->
@@ -77,6 +78,7 @@ fun SinhLucApp(
                     0 -> TodayTab(ui, sys.missedAlarm != null, sys, viewModel, controller)
                     1 -> CalendarTab(ui, viewModel)
                     2 -> ManageTab(ui, viewModel)
+                    3 -> BackupTab(ui, viewModel, controller)
                     else -> SystemStatusScreen(sys, controller)
                 }
             }

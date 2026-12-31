@@ -14,6 +14,13 @@ build/
 .kotlin/
 *.apk
 
+# Backup & exported user data (never commit backup files)
+backups/
+auto_backups/
+*sinhluc-backup*.json
+*auto-backup*.json
+*-backup*.json
+
 # IDE & OS
 .idea/
 *.iml

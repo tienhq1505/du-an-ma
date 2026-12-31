@@ -19,8 +19,11 @@ import androidx.compose.runtime.setValue
 import androidx.activity.viewModels
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import com.sinhluc.app.alarm.AlarmSyncManager
 import com.sinhluc.app.ui.MainViewModel
 import com.sinhluc.app.ui.SinhLucApp
@@ -39,6 +42,70 @@ class MainActivity : ComponentActivity(), Phase0PlatformController {
 
     private var refreshTick by mutableIntStateOf(0)
     private var askedNotificationPermissionInSession = false
+
+    private var pendingExportContent: String? = null
+    private var pendingExportCallback: ((Result<String>) -> Unit)? = null
+    private var pendingImportCallback: ((Result<String>) -> Unit)? = null
+
+    private val createJsonDocumentLauncher =
+        registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+            val content = pendingExportContent
+            val callback = pendingExportCallback
+            pendingExportContent = null
+            pendingExportCallback = null
+
+            if (callback == null) return@registerForActivityResult
+            if (uri == null || content == null) {
+                callback(Result.failure(IOException("CANCELED")))
+                return@registerForActivityResult
+            }
+
+            lifecycleScope.launch {
+                val writeResult = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val out = contentResolver.openOutputStream(uri, "wt")
+                            ?: contentResolver.openOutputStream(uri)
+                            ?: throw IOException("Không mở được luồng ghi file đã chọn.")
+                        out.use { stream ->
+                            stream.write(content.toByteArray(Charsets.UTF_8))
+                            stream.flush()
+                        }
+                        uri.lastPathSegment ?: uri.toString()
+                    }
+                }
+                callback(writeResult)
+            }
+        }
+
+    private val openJsonDocumentLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            val callback = pendingImportCallback
+            pendingImportCallback = null
+
+            if (callback == null) return@registerForActivityResult
+            if (uri == null) {
+                callback(Result.failure(IOException("CANCELED")))
+                return@registerForActivityResult
+            }
+
+            lifecycleScope.launch {
+                val readResult = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val input = contentResolver.openInputStream(uri)
+                            ?: throw IOException("Không mở được file đã chọn.")
+                        input.use { stream ->
+                            val maxBytes = 10 * 1024 * 1024
+                            val bytes = stream.readBytes()
+                            if (bytes.size > maxBytes) {
+                                throw IOException("File quá lớn (> 10 MB), không phải file JSON sao lưu.")
+                            }
+                            bytes.toString(Charsets.UTF_8).removePrefix("\uFEFF")
+                        }
+                    }
+                }
+                callback(readResult)
+            }
+        }
 
     private val viewModel: MainViewModel by viewModels {
         object : ViewModelProvider.Factory {
@@ -205,6 +272,32 @@ class MainActivity : ComponentActivity(), Phase0PlatformController {
 
     override fun getAllGuides(): List<OemAutostartGuide> {
         return OemDeviceHelper.getAllGuides()
+    }
+
+    override fun saveJsonToUserFile(
+        suggestedFileName: String,
+        jsonContent: String,
+        onFinished: (Result<String>) -> Unit
+    ) {
+        pendingExportContent = jsonContent
+        pendingExportCallback = onFinished
+        try {
+            createJsonDocumentLauncher.launch(suggestedFileName)
+        } catch (t: Throwable) {
+            pendingExportContent = null
+            pendingExportCallback = null
+            onFinished(Result.failure(t))
+        }
+    }
+
+    override fun pickJsonFromUserFile(onLoaded: (Result<String>) -> Unit) {
+        pendingImportCallback = onLoaded
+        try {
+            openJsonDocumentLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+        } catch (t: Throwable) {
+            pendingImportCallback = null
+            onLoaded(Result.failure(t))
+        }
     }
 
     private fun openAppDetailsSettings() {

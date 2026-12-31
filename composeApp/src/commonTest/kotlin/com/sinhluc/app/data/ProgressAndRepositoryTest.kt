@@ -98,6 +98,18 @@ private class InMemoryTaskStorageGateway : TaskStorageGateway {
     override suspend fun upsertMaterializedDays(entities: List<MaterializedDayEntity>) {
         entities.forEach { upsertMaterializedDay(it) }
     }
+
+    override suspend fun deleteAllLogs() {
+        logs.clear()
+    }
+
+    override suspend fun deleteAllMaterializedDays() {
+        materializedDays.clear()
+    }
+
+    override suspend fun deleteAllTasks() {
+        tasks.clear()
+    }
 }
 
 class ProgressAndRepositoryTest {
