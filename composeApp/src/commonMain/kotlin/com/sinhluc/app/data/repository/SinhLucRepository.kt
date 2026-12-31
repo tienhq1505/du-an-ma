@@ -7,8 +7,11 @@ import com.sinhluc.app.data.db.SinhLucDao
 import com.sinhluc.app.data.db.SinhLucDatabase
 import com.sinhluc.app.data.db.TaskEntity
 import com.sinhluc.app.data.db.TaskLogEntity
+import com.sinhluc.app.data.domain.CalendarMonthBuilder
+import com.sinhluc.app.data.domain.CalendarMonthData
 import com.sinhluc.app.data.domain.ProgressCalculator
 import com.sinhluc.app.data.domain.ProgressSummary
+import com.sinhluc.app.data.domain.YearMonthKey
 import com.sinhluc.app.data.model.DefaultTasks
 import com.sinhluc.app.data.model.RepeatDays
 import com.sinhluc.app.data.model.TaskCategory
@@ -304,7 +307,9 @@ class SinhLucRepository(
             )
             CheckInResult.Updated
         }
-        if (result == CheckInResult.Updated) {
+        // Chỉ đồng bộ thông báo & lịch nhắc khi tích hoặc bỏ tích ngày HÔM NAY.
+        // Sửa/tích bù ngày cũ tuyệt đối không đụng vào lịch nhắc hiện tại.
+        if (result == CheckInResult.Updated && date == today) {
             onAfterMutationSyncAlarms?.invoke()
         }
         return result
@@ -374,6 +379,43 @@ class SinhLucRepository(
             today = today,
             allActiveLogs = logs,
             materializedDays = materialized
+        )
+    }
+
+    suspend fun getCalendarMonthData(
+        yearMonth: YearMonthKey,
+        today: LocalDate,
+        nowMillis: Long
+    ): CalendarMonthData {
+        ensureInitialized(today, nowMillis)
+        val startDate = settings.getTrackingStartDate() ?: today
+        val logs = storage.getAllActiveLogs()
+        val materialized = storage.getAllMaterializedDays()
+        return CalendarMonthBuilder.buildMonth(
+            yearMonth = yearMonth,
+            trackingStartDate = startDate,
+            today = today,
+            allActiveLogs = logs,
+            materializedDays = materialized
+        )
+    }
+
+    suspend fun getDayEvaluation(
+        date: LocalDate,
+        today: LocalDate,
+        nowMillis: Long
+    ) = run {
+        ensureInitialized(today, nowMillis)
+        val startDate = settings.getTrackingStartDate() ?: today
+        val dateStr = date.toString()
+        val logs = storage.getActiveLogsForDate(dateStr)
+        val mat = storage.getMaterializedDay(dateStr)
+        ProgressCalculator.evaluateDay(
+            date = date,
+            trackingStartDate = startDate,
+            today = today,
+            activeLogsForDay = logs,
+            materializedDay = mat
         )
     }
 
