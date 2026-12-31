@@ -375,13 +375,23 @@ object AlarmCoordinator {
     }
 
     @Synchronized
-    fun drainPendingLockedCompletions(context: Context): List<PendingLockedCompletion> {
+    fun peekPendingLockedCompletions(context: Context): List<PendingLockedCompletion> {
         val dpContext = toDeviceProtectedContext(context)
-        val state = loadStateLocked(dpContext)
-        if (state.pendingCompletions.isEmpty()) return emptyList()
-        val drained = state.pendingCompletions
-        saveStateLocked(dpContext, state.copy(pendingCompletions = emptyList()))
-        return drained
+        return loadStateLocked(dpContext).pendingCompletions
+    }
+
+    @Synchronized
+    fun removeFlushedPendingLockedCompletions(
+        context: Context,
+        flushedItems: Set<PendingLockedCompletion>
+    ) {
+        if (flushedItems.isEmpty()) return
+        val dpContext = toDeviceProtectedContext(context)
+        val current = loadStateLocked(dpContext)
+        val updated = MultiAlarmStateMachine.removeFlushedPendingCompletions(current, flushedItems)
+        if (updated != current) {
+            saveStateLocked(dpContext, updated)
+        }
     }
 
     @Synchronized

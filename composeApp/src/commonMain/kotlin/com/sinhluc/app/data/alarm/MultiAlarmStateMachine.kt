@@ -204,6 +204,25 @@ object MultiAlarmStateMachine {
     fun canSnooze(snoozeCount: Int): Boolean = snoozeCount < MAX_SNOOZE_COUNT
 
     /**
+     * Chỉ xóa đúng những mục `PendingLockedCompletion` đã được ghi thành công vào Room,
+     * giữ nguyên các mục chưa ghi hoặc các mục mới được thêm vào trong lúc đang ghi Room.
+     */
+    fun removeFlushedPendingCompletions(
+        state: DpAlarmStoreState,
+        flushedItems: Set<PendingLockedCompletion>
+    ): DpAlarmStoreState {
+        if (flushedItems.isEmpty() || state.pendingCompletions.isEmpty()) {
+            return state
+        }
+        val remaining = state.pendingCompletions.filterNot { it in flushedItems }
+        return if (remaining.size == state.pendingCompletions.size) {
+            state
+        } else {
+            state.copy(pendingCompletions = remaining)
+        }
+    }
+
+    /**
      * Xử lý khi người dùng bấm nút "Hoãn 15 phút" trên thông báo:
      * - Dùng snoozeTriggerRequestCode riêng, TUYỆT ĐỐI không ghi đè nextRegularDate / regularTriggerRequestCode của ngày sau.
      * - Giữ nguyên scheduledForDate của lần nhắc này (kể cả khi hoãn trôi qua nửa đêm).
@@ -674,7 +693,12 @@ object MultiAlarmStateMachine {
         val newEntries = linkedMapOf<String, DpTaskAlarmEntry>()
         for (task in activeEnabledTasks) {
             val prevEntry = state.entries[task.id]
-            val mergedCompleted = (completedDatesByTaskId[task.id].orEmpty())
+            val pendingDatesForTask = state.pendingCompletions
+                .asSequence()
+                .filter { it.taskId == task.id }
+                .map { it.scheduledForDate }
+                .toSet()
+            val mergedCompleted = (completedDatesByTaskId[task.id].orEmpty() + pendingDatesForTask)
                 .filter { it >= minKeepDateStr }
                 .toSet()
 
