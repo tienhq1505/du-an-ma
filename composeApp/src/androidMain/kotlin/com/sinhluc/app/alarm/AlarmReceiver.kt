@@ -5,14 +5,27 @@ import android.content.Context
 import android.content.Intent
 
 /**
- * Nhận broadcast tường minh khi AlarmManager.setAlarmClock kích hoạt.
+ * Nhận broadcast tường minh từ AlarmManager.setAlarmClock cho từng đầu việc.
  * directBootAware="true" — không truy cập bộ nhớ cần mở khóa.
  */
 class AlarmReceiver : BroadcastReceiver() {
+
     override fun onReceive(context: Context, intent: Intent?) {
-        AlarmCoordinator.consumeAndNotifyIfPresent(
-            context = context,
-            isCatchUp = false
-        )
+        val action = intent?.action ?: return
+        val taskId = intent.getStringExtra(AlarmCoordinator.EXTRA_TASK_ID) ?: return
+
+        when (action) {
+            AlarmCoordinator.ACTION_TRIGGER_REGULAR_ALARM -> {
+                AlarmCoordinator.handleRegularAlarmBroadcast(context, taskId)
+            }
+            AlarmCoordinator.ACTION_TRIGGER_SNOOZE_ALARM -> {
+                snoozeHandler?.invoke(context, taskId)
+            }
+        }
+    }
+
+    companion object {
+        @Volatile
+        var snoozeHandler: ((Context, String) -> Unit)? = null
     }
 }

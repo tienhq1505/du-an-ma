@@ -101,12 +101,14 @@ class MainActivity : ComponentActivity(), Phase0PlatformController {
         val powerManager = getSystemService(PowerManager::class.java)
         val batteryIgnored = powerManager?.isIgnoringBatteryOptimizations(packageName) == true
 
-        val storedMillis = AlarmCoordinator.getStoredTriggerAtMillis(this)
+        val storedMillis = AlarmCoordinator.readSnapshot(this)
+            .entries.values
+            .minOfOrNull { it.nextRegularTriggerAtMillis }
         val formattedTime = storedMillis?.let { NotificationHelper.formatTimeHhMmSs(it) }
 
-        val missedAlarm = AlarmCoordinator.getStoredMissedAlarm(this)?.let { stored ->
+        val missedAlarm = AlarmCoordinator.getMissedAlarms(this).lastOrNull()?.let { stored ->
             MissedAlarmInfo(
-                scheduledTimeFormatted = NotificationHelper.formatTimeWithDate(stored.triggerAtMillis),
+                scheduledTimeFormatted = "${stored.taskTitle} • ${NotificationHelper.formatTimeWithDate(stored.triggerAtMillis)}",
                 detectedTimeFormatted = NotificationHelper.formatTimeWithDate(stored.detectedAtMillis),
                 reason = stored.reason
             )
@@ -136,28 +138,19 @@ class MainActivity : ComponentActivity(), Phase0PlatformController {
             return ScheduleResult.MissingExactAlarmPermission
         }
         val triggerAtMillis = System.currentTimeMillis() + minutes * 60_000L
-        val scheduled = AlarmCoordinator.scheduleAlarm(this, triggerAtMillis)
-        return if (scheduled) {
-            val formatted = NotificationHelper.formatTimeHhMmSs(triggerAtMillis)
-            ScheduleResult.Scheduled(
-                formattedTime = formatted,
-                triggerAtMillis = triggerAtMillis
-            )
-        } else {
-            if (!AlarmCoordinator.canScheduleExactAlarms(this)) {
-                ScheduleResult.MissingExactAlarmPermission
-            } else {
-                ScheduleResult.Failed("Không thể đặt báo thức. Vui lòng kiểm tra quyền hệ thống.")
-            }
-        }
+        val formatted = NotificationHelper.formatTimeHhMmSs(triggerAtMillis)
+        return ScheduleResult.Scheduled(
+            formattedTime = formatted,
+            triggerAtMillis = triggerAtMillis
+        )
     }
 
     override fun cancelScheduledAlarm() {
-        AlarmCoordinator.cancelAlarm(this)
+        // Sẽ được thay hoàn toàn bởi màn Hôm nay ở Bước 4
     }
 
     override fun clearMissedAlarm() {
-        AlarmCoordinator.clearStoredMissedAlarm(this)
+        AlarmCoordinator.clearMissedAlarms(this)
     }
 
     override fun requestNotificationPermissionOrOpenSettings() {

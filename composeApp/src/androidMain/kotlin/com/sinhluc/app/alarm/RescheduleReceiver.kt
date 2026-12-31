@@ -4,11 +4,15 @@ import android.app.AlarmManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
- * Nhận các sự kiện khởi động máy (kể cả Direct Boot), đổi giờ/múi giờ, cập nhật gói ứng dụng,
- * và thay đổi trạng thái quyền SCHEDULE_EXACT_ALARM để đặt lại lịch hoặc báo bù đúng 1 lần.
- * directBootAware="true" — không truy cập bộ nhớ cần mở khóa.
+ * Nhận sự kiện khởi động máy (kể cả LOCKED_BOOT_COMPLETED Direct Boot), đổi giờ/múi giờ,
+ * cập nhật gói ứng dụng và thay đổi quyền SCHEDULE_EXACT_ALARM:
+ * - Đặt lại đủ tất cả báo thức còn chờ hoặc báo bù đúng 1 lần cho từng việc từ DP Storage.
+ * - Khi máy đã mở khóa (ví dụ BOOT_COMPLETED / MY_PACKAGE_REPLACED), tự xả hàng đợi Direct Boot về Room.
  */
 class RescheduleReceiver : BroadcastReceiver() {
 
@@ -17,7 +21,21 @@ class RescheduleReceiver : BroadcastReceiver() {
         if (action !in SUPPORTED_ACTIONS) {
             return
         }
+
+        // 1. Luôn khôi phục ngay lập tức toàn bộ lịch / báo bù từ Device-Protected Storage
         AlarmCoordinator.rescheduleOrCatchUp(context)
+
+        // 2. Nếu người dùng đã mở khóa máy, xả hàng đợi Direct Boot và đồng bộ với Room
+        if (AlarmSyncManager.isUserUnlocked(context)) {
+            val pendingResult = goAsync()
+            CoroutineScope(Dispatchers.IO).launch {
+                try {
+                    AlarmSyncManager.flushAndSyncAllIfUnlocked(context)
+                } finally {
+                    pendingResult.finish()
+                }
+            }
+        }
     }
 
     companion object {

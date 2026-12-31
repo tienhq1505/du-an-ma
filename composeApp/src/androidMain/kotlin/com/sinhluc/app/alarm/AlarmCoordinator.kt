@@ -6,31 +6,49 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.os.Build
+import androidx.core.app.NotificationCompat
 import com.sinhluc.app.MainActivity
+import com.sinhluc.app.data.alarm.AlarmCommand
+import com.sinhluc.app.data.alarm.AlarmRequestCodes
+import com.sinhluc.app.data.alarm.AlarmTransitionResult
+import com.sinhluc.app.data.alarm.DpAlarmStoreState
+import com.sinhluc.app.data.alarm.DpMissedAlarmRecord
+import com.sinhluc.app.data.alarm.MultiAlarmStateMachine
+import com.sinhluc.app.data.alarm.PendingLockedCompletion
+import com.sinhluc.app.data.db.TaskEntity
+import kotlinx.datetime.TimeZone
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 
 /**
- * Điều phối lưu trữ mốc báo thức trong device-protected storage ("sinhluc_alarm_dp"),
- * đặt lịch bằng AlarmManager.setAlarmClock và chống nổ thông báo hai lần.
- *
- * Tất cả các hàm truy cập đều an toàn trong Direct Boot (trước khi mở khóa màn hình lần đầu).
+ * Điều phối báo thức đa đầu việc trong device-protected storage ("sinhluc_alarm_dp_v1").
+ * An toàn 100% trong Direct Boot (trước khi mở khóa màn hình lần đầu).
  */
 object AlarmCoordinator {
 
-    const val PREFS_NAME = "sinhluc_alarm_dp"
-    const val KEY_TRIGGER_AT_MILLIS = "trigger_at_millis"
-    const val KEY_MISSED_TRIGGER_AT_MILLIS = "missed_trigger_at_millis"
-    const val KEY_MISSED_DETECTED_AT_MILLIS = "missed_detected_at_millis"
-    const val KEY_MISSED_REASON = "missed_reason"
+    private const val LEGACY_PHASE0_PREFS_NAME = "sinhluc_alarm_dp"
+    private const val LEGACY_PHASE0_REQUEST_CODE = 1001
 
-    const val ALARM_BROADCAST_REQUEST_CODE = 1001
-    const val SHOW_ACTIVITY_REQUEST_CODE = 1002
-    const val ACTION_TRIGGER_ALARM = "com.sinhluc.app.action.TRIGGER_ALARM"
+    const val PREFS_NAME = "sinhluc_alarm_dp_v1"
+    private const val KEY_STATE_JSON = "alarm_store_state_json"
 
-    data class StoredMissedAlarm(
-        val triggerAtMillis: Long,
-        val detectedAtMillis: Long,
-        val reason: String
-    )
+    const val ACTION_TRIGGER_REGULAR_ALARM = "com.sinhluc.app.action.TRIGGER_REGULAR_ALARM"
+    const val ACTION_TRIGGER_SNOOZE_ALARM = "com.sinhluc.app.action.TRIGGER_SNOOZE_ALARM"
+
+    const val EXTRA_TASK_ID = "extra_task_id"
+    const val EXTRA_ALARM_SLOT_ID = "extra_alarm_slot_id"
+    const val EXTRA_SCHEDULED_FOR_DATE = "extra_scheduled_for_date"
+    const val EXTRA_SNOOZE_COUNT = "extra_snooze_count"
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    /** Hook gắn các nút hành động (Xong / Hoãn 15 phút) ở Bước 3. */
+    @Volatile
+    var notificationActionProvider: ((Context, AlarmCommand.ShowTaskNotification) -> List<NotificationCompat.Action>)? =
+        null
 
     private fun toDeviceProtectedContext(context: Context): Context {
         return if (context.isDeviceProtectedStorage) {
@@ -53,191 +71,285 @@ object AlarmCoordinator {
         return alarmManager.canScheduleExactAlarms()
     }
 
-    private fun buildShowActivityPendingIntent(dpContext: Context): PendingIntent {
+    private fun loadStateLocked(dpContext: Context): DpAlarmStoreState {
+        val raw = prefs(dpContext).getString(KEY_STATE_JSON, null)
+        val parsed = if (raw.isNullOrBlank()) {
+            DpAlarmStoreState()
+        } else {
+            runCatching { json.decodeFromString<DpAlarmStoreState>(raw) }
+                .getOrElse { DpAlarmStoreState() }
+        }
+        if (!parsed.migratedFromPhase0) {
+            cleanupLegacyPhase0Alarm(dpContext)
+            val migrated = parsed.copy(migratedFromPhase0 = true)
+            saveStateLocked(dpContext, migrated)
+            return migrated
+        }
+        return parsed
+    }
+
+    private fun saveStateLocked(dpContext: Context, state: DpAlarmStoreState): Boolean {
+        val encoded = json.encodeToString(state)
+        return prefs(dpContext).edit().putString(KEY_STATE_JSON, encoded).commit()
+    }
+
+    private fun cleanupLegacyPhase0Alarm(dpContext: Context) {
+        val legacyPrefs = dpContext.getSharedPreferences(LEGACY_PHASE0_PREFS_NAME, Context.MODE_PRIVATE)
+        legacyPrefs.edit().clear().commit()
+        val alarmManager = dpContext.getSystemService(AlarmManager::class.java)
+        val legacyIntent = Intent(dpContext, AlarmReceiver::class.java).apply {
+            action = "com.sinhluc.app.action.TRIGGER_ALARM"
+            addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+        }
+        val legacyPi = PendingIntent.getBroadcast(
+            dpContext,
+            LEGACY_PHASE0_REQUEST_CODE,
+            legacyIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        alarmManager?.cancel(legacyPi)
+    }
+
+    private fun buildShowActivityPendingIntent(dpContext: Context, alarmSlotId: Int): PendingIntent {
         val showIntent = Intent(dpContext, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
         return PendingIntent.getActivity(
             dpContext,
-            SHOW_ACTIVITY_REQUEST_CODE,
+            AlarmRequestCodes.showActivityRequestCode(alarmSlotId),
             showIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
     }
 
-    private fun buildTriggerBroadcastPendingIntent(dpContext: Context): PendingIntent {
-        val broadcastIntent = Intent(dpContext, AlarmReceiver::class.java).apply {
-            action = ACTION_TRIGGER_ALARM
+    private fun buildRegularBroadcastPendingIntent(
+        dpContext: Context,
+        taskId: String,
+        alarmSlotId: Int
+    ): PendingIntent {
+        val intent = Intent(dpContext, AlarmReceiver::class.java).apply {
+            action = ACTION_TRIGGER_REGULAR_ALARM
+            putExtra(EXTRA_TASK_ID, taskId)
+            putExtra(EXTRA_ALARM_SLOT_ID, alarmSlotId)
             addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
         }
         return PendingIntent.getBroadcast(
             dpContext,
-            ALARM_BROADCAST_REQUEST_CODE,
-            broadcastIntent,
+            AlarmRequestCodes.regularTriggerRequestCode(alarmSlotId),
+            intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
     }
 
-    private fun setAlarmClockInternal(dpContext: Context, triggerAtMillis: Long) {
-        val alarmManager = dpContext.getSystemService(AlarmManager::class.java)
-            ?: throw IllegalStateException("Không lấy được AlarmManager")
-        val showIntent = buildShowActivityPendingIntent(dpContext)
-        val triggerIntent = buildTriggerBroadcastPendingIntent(dpContext)
-        val alarmClockInfo = AlarmManager.AlarmClockInfo(triggerAtMillis, showIntent)
-        alarmManager.setAlarmClock(alarmClockInfo, triggerIntent)
-    }
-
-    @Synchronized
-    fun getStoredTriggerAtMillis(context: Context): Long? {
-        val dpContext = toDeviceProtectedContext(context)
-        val p = prefs(dpContext)
-        if (!p.contains(KEY_TRIGGER_AT_MILLIS)) {
-            return null
+    private fun buildSnoozeBroadcastPendingIntent(
+        dpContext: Context,
+        taskId: String,
+        alarmSlotId: Int,
+        scheduledForDate: String = "",
+        snoozeCount: Int = 0
+    ): PendingIntent {
+        val intent = Intent(dpContext, AlarmReceiver::class.java).apply {
+            action = ACTION_TRIGGER_SNOOZE_ALARM
+            putExtra(EXTRA_TASK_ID, taskId)
+            putExtra(EXTRA_ALARM_SLOT_ID, alarmSlotId)
+            putExtra(EXTRA_SCHEDULED_FOR_DATE, scheduledForDate)
+            putExtra(EXTRA_SNOOZE_COUNT, snoozeCount)
+            addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
         }
-        val value = p.getLong(KEY_TRIGGER_AT_MILLIS, -1L)
-        return if (value > 0L) value else null
-    }
-
-    /**
-     * Đặt mốc báo thức mới từ giao diện người dùng.
-     * Lưu đồng bộ bằng commit() trong device-protected storage trước khi gọi setAlarmClock.
-     */
-    @Synchronized
-    fun scheduleAlarm(context: Context, triggerAtMillis: Long): Boolean {
-        val dpContext = toDeviceProtectedContext(context)
-        if (!canScheduleExactAlarms(dpContext)) {
-            return false
-        }
-        val p = prefs(dpContext)
-        val saved = p.edit().putLong(KEY_TRIGGER_AT_MILLIS, triggerAtMillis).commit()
-        if (!saved) {
-            return false
-        }
-        return try {
-            setAlarmClockInternal(dpContext, triggerAtMillis)
-            true
-        } catch (_: SecurityException) {
-            p.edit().remove(KEY_TRIGGER_AT_MILLIS).commit()
-            false
-        }
-    }
-
-    /**
-     * Hủy báo thức đang chờ và xóa mốc khỏi device-protected storage (commit).
-     */
-    @Synchronized
-    fun cancelAlarm(context: Context) {
-        val dpContext = toDeviceProtectedContext(context)
-        prefs(dpContext).edit().remove(KEY_TRIGGER_AT_MILLIS).commit()
-        val alarmManager = dpContext.getSystemService(AlarmManager::class.java)
-        val triggerIntent = buildTriggerBroadcastPendingIntent(dpContext)
-        alarmManager?.cancel(triggerIntent)
-    }
-
-    @Synchronized
-    fun getStoredMissedAlarm(context: Context): StoredMissedAlarm? {
-        val dpContext = toDeviceProtectedContext(context)
-        val p = prefs(dpContext)
-        if (!p.contains(KEY_MISSED_TRIGGER_AT_MILLIS)) {
-            return null
-        }
-        val triggerAt = p.getLong(KEY_MISSED_TRIGGER_AT_MILLIS, -1L)
-        if (triggerAt <= 0L) {
-            return null
-        }
-        val detectedAt = p.getLong(KEY_MISSED_DETECTED_AT_MILLIS, triggerAt)
-        val reason = p.getString(KEY_MISSED_REASON, null) ?: "Không gửi được thông báo"
-        return StoredMissedAlarm(
-            triggerAtMillis = triggerAt,
-            detectedAtMillis = detectedAt,
-            reason = reason
+        return PendingIntent.getBroadcast(
+            dpContext,
+            AlarmRequestCodes.snoozeTriggerRequestCode(alarmSlotId),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
     }
 
-    @Synchronized
-    fun clearStoredMissedAlarm(context: Context) {
-        val dpContext = toDeviceProtectedContext(context)
-        prefs(dpContext).edit()
-            .remove(KEY_MISSED_TRIGGER_AT_MILLIS)
-            .remove(KEY_MISSED_DETECTED_AT_MILLIS)
-            .remove(KEY_MISSED_REASON)
-            .commit()
-    }
-
-    /**
-     * Hàm đồng bộ DÙNG CHUNG cho cả AlarmReceiver và RescheduleReceiver:
-     * đọc và xóa mốc bằng commit(), chỉ phát thông báo (cùng ALARM_NOTIFICATION_ID)
-     * nếu mốc còn tồn tại trong sinhluc_alarm_dp.
-     * Nếu không gửi được thông báo (thiếu quyền hoặc kênh bị tắt), lưu "lần nhắc bị lỡ"
-     * vào device-protected storage để cảnh báo trên màn hình.
-     */
-    @Synchronized
-    fun consumeAndNotifyIfPresent(context: Context, isCatchUp: Boolean): Boolean {
-        val dpContext = toDeviceProtectedContext(context)
-        val p = prefs(dpContext)
-        if (!p.contains(KEY_TRIGGER_AT_MILLIS)) {
-            return false
-        }
-        val triggerAtMillis = p.getLong(KEY_TRIGGER_AT_MILLIS, -1L)
-        val removed = p.edit().remove(KEY_TRIGGER_AT_MILLIS).commit()
-        if (!removed || triggerAtMillis <= 0L) {
-            return false
-        }
-
-        // Hủy PendingIntent còn sót trong AlarmManager (nếu hàm được gọi từ nhánh báo bù)
+    private fun executeCommandsLocked(
+        dpContext: Context,
+        baseState: DpAlarmStoreState,
+        commands: List<AlarmCommand>,
+        nowMillis: Long
+    ): DpAlarmStoreState {
         val alarmManager = dpContext.getSystemService(AlarmManager::class.java)
-        alarmManager?.cancel(buildTriggerBroadcastPendingIntent(dpContext))
+        val canExact = canScheduleExactAlarms(dpContext)
+        val extraMissed = mutableListOf<DpMissedAlarmRecord>()
 
-        val outcome = NotificationHelper.showAlarmNotification(
-            context = dpContext,
-            scheduledTriggerAtMillis = triggerAtMillis,
-            isCatchUp = isCatchUp
-        )
-        if (outcome != NotificationSendOutcome.SENT) {
-            p.edit()
-                .putLong(KEY_MISSED_TRIGGER_AT_MILLIS, triggerAtMillis)
-                .putLong(KEY_MISSED_DETECTED_AT_MILLIS, System.currentTimeMillis())
-                .putString(
-                    KEY_MISSED_REASON,
-                    outcome.failureReasonVi ?: "Không gửi được thông báo"
-                )
-                .commit()
+        for (cmd in commands) {
+            when (cmd) {
+                is AlarmCommand.ScheduleRegularAlarm -> {
+                    if (canExact && alarmManager != null) {
+                        try {
+                            val showPi = buildShowActivityPendingIntent(dpContext, cmd.alarmSlotId)
+                            val triggerPi = buildRegularBroadcastPendingIntent(
+                                dpContext,
+                                cmd.taskId,
+                                cmd.alarmSlotId
+                            )
+                            alarmManager.setAlarmClock(
+                                AlarmManager.AlarmClockInfo(cmd.triggerAtMillis, showPi),
+                                triggerPi
+                            )
+                        } catch (_: SecurityException) {
+                            // Trên API 31-32 nếu chưa cấp quyền thì giữ nguyên mốc trong DP, không crash
+                        }
+                    }
+                }
+                is AlarmCommand.CancelRegularAlarm -> {
+                    val triggerPi = buildRegularBroadcastPendingIntent(
+                        dpContext,
+                        cmd.taskId,
+                        cmd.alarmSlotId
+                    )
+                    alarmManager?.cancel(triggerPi)
+                }
+                is AlarmCommand.ScheduleSnoozeAlarm -> {
+                    if (canExact && alarmManager != null) {
+                        try {
+                            val showPi = buildShowActivityPendingIntent(dpContext, cmd.alarmSlotId)
+                            val snoozePi = buildSnoozeBroadcastPendingIntent(
+                                dpContext = dpContext,
+                                taskId = cmd.taskId,
+                                alarmSlotId = cmd.alarmSlotId,
+                                scheduledForDate = cmd.scheduledForDate,
+                                snoozeCount = cmd.snoozeCount
+                            )
+                            alarmManager.setAlarmClock(
+                                AlarmManager.AlarmClockInfo(cmd.triggerAtMillis, showPi),
+                                snoozePi
+                            )
+                        } catch (_: SecurityException) {
+                            // Giữ nguyên mốc snooze trong DP, không crash
+                        }
+                    }
+                }
+                is AlarmCommand.CancelSnoozeAlarm -> {
+                    val snoozePi = buildSnoozeBroadcastPendingIntent(
+                        dpContext = dpContext,
+                        taskId = cmd.taskId,
+                        alarmSlotId = cmd.alarmSlotId
+                    )
+                    alarmManager?.cancel(snoozePi)
+                }
+                is AlarmCommand.ShowTaskNotification -> {
+                    val outcome = NotificationHelper.showTaskNotification(
+                        context = dpContext,
+                        cmd = cmd,
+                        actionProvider = notificationActionProvider
+                    )
+                    if (outcome != NotificationSendOutcome.SENT) {
+                        extraMissed += DpMissedAlarmRecord(
+                            taskId = cmd.taskId,
+                            taskTitle = cmd.title,
+                            scheduledForDate = cmd.scheduledForDate,
+                            triggerAtMillis = cmd.originalTriggerAtMillis,
+                            detectedAtMillis = nowMillis,
+                            reason = outcome.failureReasonVi ?: "Không gửi được thông báo"
+                        )
+                    }
+                }
+                is AlarmCommand.DismissTaskNotification -> {
+                    NotificationHelper.dismissNotification(dpContext, cmd.alarmSlotId)
+                }
+            }
         }
-        return true
+
+        return if (extraMissed.isEmpty()) {
+            baseState
+        } else {
+            val combined = (baseState.missedAlarms + extraMissed).takeLast(20)
+            baseState.copy(missedAlarms = combined)
+        }
     }
 
-    /**
-     * Xử lý đặt lại lịch hoặc báo bù khi khởi động máy, đổi giờ/múi giờ, cập nhật app
-     * hoặc thay đổi quyền báo thức chính xác.
-     */
+    internal fun applyTransitionLocked(
+        dpContext: Context,
+        nowMillis: Long,
+        transitionBlock: (DpAlarmStoreState) -> AlarmTransitionResult
+    ): DpAlarmStoreState {
+        val current = loadStateLocked(dpContext)
+        val result = transitionBlock(current)
+        // Lưu trạng thái mới trước (commit) rồi thực thi lệnh hệ thống để chống nổ kép
+        saveStateLocked(dpContext, result.newState)
+        val postState = executeCommandsLocked(dpContext, result.newState, result.commands, nowMillis)
+        if (postState != result.newState) {
+            saveStateLocked(dpContext, postState)
+        }
+        return postState
+    }
+
+    @Synchronized
+    fun handleRegularAlarmBroadcast(context: Context, taskId: String) {
+        val dpContext = toDeviceProtectedContext(context)
+        val now = System.currentTimeMillis()
+        applyTransitionLocked(dpContext, now) { state ->
+            MultiAlarmStateMachine.onRegularAlarmTriggered(
+                state = state,
+                taskId = taskId,
+                nowMillis = now,
+                timeZone = TimeZone.currentSystemDefault()
+            )
+        }
+    }
+
     @Synchronized
     fun rescheduleOrCatchUp(context: Context) {
         val dpContext = toDeviceProtectedContext(context)
-        val p = prefs(dpContext)
-        if (!p.contains(KEY_TRIGGER_AT_MILLIS)) {
-            return
-        }
-        val triggerAtMillis = p.getLong(KEY_TRIGGER_AT_MILLIS, -1L)
-        if (triggerAtMillis <= 0L) {
-            p.edit().remove(KEY_TRIGGER_AT_MILLIS).commit()
-            return
-        }
-
         val now = System.currentTimeMillis()
-        if (triggerAtMillis <= now) {
-            // Mốc đã qua: báo bù đúng 1 lần qua hàm đồng bộ dùng chung
-            consumeAndNotifyIfPresent(dpContext, isCatchUp = true)
-        } else {
-            // Mốc còn ở tương lai: đặt lại bằng setAlarmClock.
-            // Trên API 31-32 nếu canScheduleExactAlarms() == false thì giữ nguyên mốc giờ, không crash.
-            if (!canScheduleExactAlarms(dpContext)) {
-                return
-            }
-            try {
-                setAlarmClockInternal(dpContext, triggerAtMillis)
-            } catch (_: SecurityException) {
-                // Giữ nguyên mốc giờ trong sinhluc_alarm_dp, không crash
-            }
+        applyTransitionLocked(dpContext, now) { state ->
+            MultiAlarmStateMachine.onRescheduleOrCatchUpAll(
+                state = state,
+                nowMillis = now,
+                timeZone = TimeZone.currentSystemDefault()
+            )
         }
+    }
+
+    @Synchronized
+    fun syncFromRoomSnapshot(
+        context: Context,
+        allTasks: List<TaskEntity>,
+        completedDatesByTaskId: Map<String, Set<String>>
+    ) {
+        val dpContext = toDeviceProtectedContext(context)
+        val now = System.currentTimeMillis()
+        applyTransitionLocked(dpContext, now) { state ->
+            MultiAlarmStateMachine.syncFromRoom(
+                state = state,
+                allTasks = allTasks,
+                completedDatesByTaskId = completedDatesByTaskId,
+                nowMillis = now,
+                timeZone = TimeZone.currentSystemDefault()
+            )
+        }
+    }
+
+    @Synchronized
+    fun drainPendingLockedCompletions(context: Context): List<PendingLockedCompletion> {
+        val dpContext = toDeviceProtectedContext(context)
+        val state = loadStateLocked(dpContext)
+        if (state.pendingCompletions.isEmpty()) return emptyList()
+        val drained = state.pendingCompletions
+        saveStateLocked(dpContext, state.copy(pendingCompletions = emptyList()))
+        return drained
+    }
+
+    @Synchronized
+    fun getMissedAlarms(context: Context): List<DpMissedAlarmRecord> {
+        val dpContext = toDeviceProtectedContext(context)
+        return loadStateLocked(dpContext).missedAlarms
+    }
+
+    @Synchronized
+    fun clearMissedAlarms(context: Context) {
+        val dpContext = toDeviceProtectedContext(context)
+        val state = loadStateLocked(dpContext)
+        if (state.missedAlarms.isNotEmpty()) {
+            saveStateLocked(dpContext, state.copy(missedAlarms = emptyList()))
+        }
+    }
+
+    @Synchronized
+    fun readSnapshot(context: Context): DpAlarmStoreState {
+        return loadStateLocked(toDeviceProtectedContext(context))
     }
 }

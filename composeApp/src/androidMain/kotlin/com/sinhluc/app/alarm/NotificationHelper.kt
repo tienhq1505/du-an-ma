@@ -15,6 +15,8 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.sinhluc.app.MainActivity
 import com.sinhluc.app.R
+import com.sinhluc.app.data.alarm.AlarmCommand
+import com.sinhluc.app.data.alarm.AlarmRequestCodes
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -28,17 +30,15 @@ enum class NotificationSendOutcome(val failureReasonVi: String?) {
 }
 
 /**
- * Hiển thị thông báo báo thức của Giai đoạn 0.
- * An toàn trong Direct Boot: tuyệt đối không truy cập bộ nhớ cần mở khóa (Credential-Encrypted).
+ * Hiển thị thông báo nhắc việc đa đầu việc của Giai đoạn 1.
+ * An toàn tuyệt đối trong Direct Boot: không truy cập bộ nhớ cần mở khóa (Credential-Encrypted).
  */
 object NotificationHelper {
 
     const val CHANNEL_ID = "sinhluc_alarm_high_v1"
-    const val ALARM_NOTIFICATION_ID = 1001
-    private const val CONTENT_INTENT_REQUEST_CODE = 1003
 
     private val timeFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
-    private val dateTimeFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss (dd/MM)")
+    private val dateTimeFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm (dd/MM)")
 
     private fun toDeviceProtectedContext(context: Context): Context {
         return if (context.isDeviceProtectedStorage) {
@@ -104,10 +104,16 @@ object NotificationHelper {
             .format(dateTimeFormatter)
     }
 
-    fun showAlarmNotification(
+    fun dismissNotification(context: Context, alarmSlotId: Int) {
+        val dpContext = toDeviceProtectedContext(context)
+        val manager = dpContext.getSystemService(NotificationManager::class.java) ?: return
+        manager.cancel(AlarmRequestCodes.notificationId(alarmSlotId))
+    }
+
+    fun showTaskNotification(
         context: Context,
-        scheduledTriggerAtMillis: Long,
-        isCatchUp: Boolean
+        cmd: AlarmCommand.ShowTaskNotification,
+        actionProvider: ((Context, AlarmCommand.ShowTaskNotification) -> List<NotificationCompat.Action>)? = null
     ): NotificationSendOutcome {
         val dpContext = toDeviceProtectedContext(context)
         ensureChannel(dpContext)
@@ -133,19 +139,21 @@ object NotificationHelper {
             return NotificationSendOutcome.CHANNEL_DISABLED
         }
 
-        val scheduledTimeText = formatTimeHhMmSs(scheduledTriggerAtMillis)
-        val nowTimeText = formatTimeHhMmSs(System.currentTimeMillis())
-
-        val title = if (isCatchUp) {
-            "Sinh Lực: Báo bù nhắc việc ($scheduledTimeText)"
+        val hhMm = "%02d:%02d".format(cmd.reminderHour, cmd.reminderMinute)
+        val title = if (cmd.isCatchUp) {
+            "Báo bù: ${cmd.title}"
         } else {
-            "Sinh Lực: Đến giờ nhắc ($scheduledTimeText)"
+            cmd.title
         }
 
-        val body = if (isCatchUp) {
-            "Mốc hẹn lúc $scheduledTimeText đã qua (báo bù 1 lần lúc $nowTimeText)."
-        } else {
-            "Đã đến mốc hẹn lúc $scheduledTimeText."
+        val body = buildString {
+            if (cmd.isCatchUp) {
+                append("Mốc $hhMm (${cmd.scheduledForDate}) đã qua — báo bù 1 lần.")
+            } else if (cmd.snoozeCount > 0) {
+                append("Nhắc lại lần ${cmd.snoozeCount}/2 cho mốc $hhMm (${cmd.scheduledForDate}).")
+            } else {
+                append("Đến giờ thực hiện việc ($hhMm • ${cmd.scheduledForDate}).")
+            }
         }
 
         val openAppIntent = Intent(dpContext, MainActivity::class.java).apply {
@@ -153,12 +161,12 @@ object NotificationHelper {
         }
         val contentPendingIntent = PendingIntent.getActivity(
             dpContext,
-            CONTENT_INTENT_REQUEST_CODE,
+            AlarmRequestCodes.showActivityRequestCode(cmd.alarmSlotId),
             openAppIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val notification = NotificationCompat.Builder(dpContext, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(dpContext, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
             .setContentText(body)
@@ -171,10 +179,13 @@ object NotificationHelper {
             .setDefaults(NotificationCompat.DEFAULT_ALL)
             .setAutoCancel(true)
             .setContentIntent(contentPendingIntent)
-            .build()
+
+        actionProvider?.invoke(dpContext, cmd)?.forEach { action ->
+            builder.addAction(action)
+        }
 
         return try {
-            manager.notify(ALARM_NOTIFICATION_ID, notification)
+            manager.notify(AlarmRequestCodes.notificationId(cmd.alarmSlotId), builder.build())
             NotificationSendOutcome.SENT
         } catch (_: Throwable) {
             NotificationSendOutcome.FAILED_EXCEPTION
