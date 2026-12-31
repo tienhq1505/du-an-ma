@@ -19,6 +19,14 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
+enum class NotificationSendOutcome(val failureReasonVi: String?) {
+    SENT(null),
+    MISSING_PERMISSION("Thiếu quyền thông báo (POST_NOTIFICATIONS)"),
+    APP_NOTIFICATIONS_DISABLED("Thông báo của ứng dụng đang bị tắt trong Cài đặt"),
+    CHANNEL_DISABLED("Kênh thông báo 'Nhắc việc Sinh Lực' đang bị tắt"),
+    FAILED_EXCEPTION("Hệ thống không cho phép gửi thông báo")
+}
+
 /**
  * Hiển thị thông báo báo thức của Giai đoạn 0.
  * An toàn trong Direct Boot: tuyệt đối không truy cập bộ nhớ cần mở khóa (Credential-Encrypted).
@@ -30,6 +38,7 @@ object NotificationHelper {
     private const val CONTENT_INTENT_REQUEST_CODE = 1003
 
     private val timeFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
+    private val dateTimeFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss (dd/MM)")
 
     private fun toDeviceProtectedContext(context: Context): Context {
         return if (context.isDeviceProtectedStorage) {
@@ -65,17 +74,41 @@ object NotificationHelper {
         manager.createNotificationChannel(channel)
     }
 
+    fun isChannelEnabled(context: Context): Boolean {
+        val dpContext = toDeviceProtectedContext(context)
+        ensureChannel(dpContext)
+        val manager = dpContext.getSystemService(NotificationManager::class.java) ?: return false
+        val channel = manager.getNotificationChannel(CHANNEL_ID) ?: return false
+        if (channel.importance == NotificationManager.IMPORTANCE_NONE) {
+            return false
+        }
+        val groupId = channel.group
+        if (groupId != null) {
+            val group = manager.getNotificationChannelGroup(groupId)
+            if (group != null && group.isBlocked) {
+                return false
+            }
+        }
+        return true
+    }
+
     fun formatTimeHhMmSs(epochMillis: Long): String {
         return Instant.ofEpochMilli(epochMillis)
             .atZone(ZoneId.systemDefault())
             .format(timeFormatter)
     }
 
+    fun formatTimeWithDate(epochMillis: Long): String {
+        return Instant.ofEpochMilli(epochMillis)
+            .atZone(ZoneId.systemDefault())
+            .format(dateTimeFormatter)
+    }
+
     fun showAlarmNotification(
         context: Context,
         scheduledTriggerAtMillis: Long,
         isCatchUp: Boolean
-    ) {
+    ): NotificationSendOutcome {
         val dpContext = toDeviceProtectedContext(context)
         ensureChannel(dpContext)
 
@@ -85,11 +118,21 @@ object NotificationHelper {
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
-                return
+                return NotificationSendOutcome.MISSING_PERMISSION
             }
         }
 
-        val manager = dpContext.getSystemService(NotificationManager::class.java) ?: return
+        val manager = dpContext.getSystemService(NotificationManager::class.java)
+            ?: return NotificationSendOutcome.FAILED_EXCEPTION
+
+        if (!manager.areNotificationsEnabled()) {
+            return NotificationSendOutcome.APP_NOTIFICATIONS_DISABLED
+        }
+
+        if (!isChannelEnabled(dpContext)) {
+            return NotificationSendOutcome.CHANNEL_DISABLED
+        }
+
         val scheduledTimeText = formatTimeHhMmSs(scheduledTriggerAtMillis)
         val nowTimeText = formatTimeHhMmSs(System.currentTimeMillis())
 
@@ -130,10 +173,11 @@ object NotificationHelper {
             .setContentIntent(contentPendingIntent)
             .build()
 
-        try {
+        return try {
             manager.notify(ALARM_NOTIFICATION_ID, notification)
-        } catch (_: SecurityException) {
-            // Phòng trường hợp quyền thông báo bị thu hồi ngay thời điểm gửi
+            NotificationSendOutcome.SENT
+        } catch (_: Throwable) {
+            NotificationSendOutcome.FAILED_EXCEPTION
         }
     }
 }

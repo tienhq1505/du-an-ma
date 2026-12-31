@@ -21,6 +21,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.sinhluc.app.alarm.AlarmCoordinator
 import com.sinhluc.app.alarm.NotificationHelper
+import com.sinhluc.app.model.MissedAlarmInfo
 import com.sinhluc.app.model.OemAutostartGuide
 import com.sinhluc.app.model.Phase0PlatformController
 import com.sinhluc.app.model.ScheduleResult
@@ -74,6 +75,8 @@ class MainActivity : ComponentActivity(), Phase0PlatformController {
     }
 
     override fun onResume() {
+        // Đặt lại báo thức còn chờ hoặc báo bù trước, rồi mới làm mới màn hình
+        AlarmCoordinator.rescheduleOrCatchUp(this)
         super.onResume()
         refreshTick++
     }
@@ -89,7 +92,9 @@ class MainActivity : ComponentActivity(), Phase0PlatformController {
         } else {
             true
         }
-        val notificationGranted = runtimePostNotificationGranted && notificationsEnabledInSystem
+        val channelEnabled = NotificationHelper.isChannelEnabled(this)
+        val notificationGranted =
+            runtimePostNotificationGranted && notificationsEnabledInSystem && channelEnabled
 
         val exactAlarmGranted = AlarmCoordinator.canScheduleExactAlarms(this)
 
@@ -99,17 +104,27 @@ class MainActivity : ComponentActivity(), Phase0PlatformController {
         val storedMillis = AlarmCoordinator.getStoredTriggerAtMillis(this)
         val formattedTime = storedMillis?.let { NotificationHelper.formatTimeHhMmSs(it) }
 
+        val missedAlarm = AlarmCoordinator.getStoredMissedAlarm(this)?.let { stored ->
+            MissedAlarmInfo(
+                scheduledTimeFormatted = NotificationHelper.formatTimeWithDate(stored.triggerAtMillis),
+                detectedTimeFormatted = NotificationHelper.formatTimeWithDate(stored.detectedAtMillis),
+                reason = stored.reason
+            )
+        }
+
         return SystemPermissionState(
             deviceSummary = OemDeviceHelper.buildDeviceSummary(),
             detectedProfile = OemDeviceHelper.detectOemProfile(),
             sdkInt = sdk,
             notificationGranted = notificationGranted,
+            notificationChannelEnabled = channelEnabled,
             requiresRuntimeNotificationPermission = sdk >= Build.VERSION_CODES.TIRAMISU && !runtimePostNotificationGranted,
             exactAlarmGranted = exactAlarmGranted,
             isApi31Or32 = sdk in Build.VERSION_CODES.S..Build.VERSION_CODES.S_V2,
             batteryOptimizationIgnored = batteryIgnored,
             scheduledTriggerAtMillis = storedMillis,
-            scheduledTimeFormatted = formattedTime
+            scheduledTimeFormatted = formattedTime,
+            missedAlarm = missedAlarm
         )
     }
 
@@ -139,6 +154,10 @@ class MainActivity : ComponentActivity(), Phase0PlatformController {
 
     override fun cancelScheduledAlarm() {
         AlarmCoordinator.cancelAlarm(this)
+    }
+
+    override fun clearMissedAlarm() {
+        AlarmCoordinator.clearStoredMissedAlarm(this)
     }
 
     override fun requestNotificationPermissionOrOpenSettings() {

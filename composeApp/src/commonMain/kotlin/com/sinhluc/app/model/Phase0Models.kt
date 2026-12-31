@@ -18,17 +18,25 @@ data class OemAutostartGuide(
     val note: String
 )
 
+data class MissedAlarmInfo(
+    val scheduledTimeFormatted: String,
+    val detectedTimeFormatted: String,
+    val reason: String
+)
+
 data class SystemPermissionState(
     val deviceSummary: String,
     val detectedProfile: OemProfile,
     val sdkInt: Int,
     val notificationGranted: Boolean,
+    val notificationChannelEnabled: Boolean,
     val requiresRuntimeNotificationPermission: Boolean,
     val exactAlarmGranted: Boolean,
     val isApi31Or32: Boolean,
     val batteryOptimizationIgnored: Boolean,
     val scheduledTriggerAtMillis: Long?,
-    val scheduledTimeFormatted: String?
+    val scheduledTimeFormatted: String?,
+    val missedAlarm: MissedAlarmInfo?
 )
 
 sealed interface ScheduleResult {
@@ -42,6 +50,7 @@ interface Phase0PlatformController {
     fun readState(): SystemPermissionState
     fun scheduleAfterMinutes(minutes: Int): ScheduleResult
     fun cancelScheduledAlarm()
+    fun clearMissedAlarm()
     fun requestNotificationPermissionOrOpenSettings()
     fun openNotificationSettings()
     fun openExactAlarmSettings()

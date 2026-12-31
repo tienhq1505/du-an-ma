@@ -18,10 +18,19 @@ object AlarmCoordinator {
 
     const val PREFS_NAME = "sinhluc_alarm_dp"
     const val KEY_TRIGGER_AT_MILLIS = "trigger_at_millis"
+    const val KEY_MISSED_TRIGGER_AT_MILLIS = "missed_trigger_at_millis"
+    const val KEY_MISSED_DETECTED_AT_MILLIS = "missed_detected_at_millis"
+    const val KEY_MISSED_REASON = "missed_reason"
 
     const val ALARM_BROADCAST_REQUEST_CODE = 1001
     const val SHOW_ACTIVITY_REQUEST_CODE = 1002
     const val ACTION_TRIGGER_ALARM = "com.sinhluc.app.action.TRIGGER_ALARM"
+
+    data class StoredMissedAlarm(
+        val triggerAtMillis: Long,
+        val detectedAtMillis: Long,
+        val reason: String
+    )
 
     private fun toDeviceProtectedContext(context: Context): Context {
         return if (context.isDeviceProtectedStorage) {
@@ -125,10 +134,42 @@ object AlarmCoordinator {
         alarmManager?.cancel(triggerIntent)
     }
 
+    @Synchronized
+    fun getStoredMissedAlarm(context: Context): StoredMissedAlarm? {
+        val dpContext = toDeviceProtectedContext(context)
+        val p = prefs(dpContext)
+        if (!p.contains(KEY_MISSED_TRIGGER_AT_MILLIS)) {
+            return null
+        }
+        val triggerAt = p.getLong(KEY_MISSED_TRIGGER_AT_MILLIS, -1L)
+        if (triggerAt <= 0L) {
+            return null
+        }
+        val detectedAt = p.getLong(KEY_MISSED_DETECTED_AT_MILLIS, triggerAt)
+        val reason = p.getString(KEY_MISSED_REASON, null) ?: "Không gửi được thông báo"
+        return StoredMissedAlarm(
+            triggerAtMillis = triggerAt,
+            detectedAtMillis = detectedAt,
+            reason = reason
+        )
+    }
+
+    @Synchronized
+    fun clearStoredMissedAlarm(context: Context) {
+        val dpContext = toDeviceProtectedContext(context)
+        prefs(dpContext).edit()
+            .remove(KEY_MISSED_TRIGGER_AT_MILLIS)
+            .remove(KEY_MISSED_DETECTED_AT_MILLIS)
+            .remove(KEY_MISSED_REASON)
+            .commit()
+    }
+
     /**
      * Hàm đồng bộ DÙNG CHUNG cho cả AlarmReceiver và RescheduleReceiver:
      * đọc và xóa mốc bằng commit(), chỉ phát thông báo (cùng ALARM_NOTIFICATION_ID)
      * nếu mốc còn tồn tại trong sinhluc_alarm_dp.
+     * Nếu không gửi được thông báo (thiếu quyền hoặc kênh bị tắt), lưu "lần nhắc bị lỡ"
+     * vào device-protected storage để cảnh báo trên màn hình.
      */
     @Synchronized
     fun consumeAndNotifyIfPresent(context: Context, isCatchUp: Boolean): Boolean {
@@ -147,11 +188,21 @@ object AlarmCoordinator {
         val alarmManager = dpContext.getSystemService(AlarmManager::class.java)
         alarmManager?.cancel(buildTriggerBroadcastPendingIntent(dpContext))
 
-        NotificationHelper.showAlarmNotification(
+        val outcome = NotificationHelper.showAlarmNotification(
             context = dpContext,
             scheduledTriggerAtMillis = triggerAtMillis,
             isCatchUp = isCatchUp
         )
+        if (outcome != NotificationSendOutcome.SENT) {
+            p.edit()
+                .putLong(KEY_MISSED_TRIGGER_AT_MILLIS, triggerAtMillis)
+                .putLong(KEY_MISSED_DETECTED_AT_MILLIS, System.currentTimeMillis())
+                .putString(
+                    KEY_MISSED_REASON,
+                    outcome.failureReasonVi ?: "Không gửi được thông báo"
+                )
+                .commit()
+        }
         return true
     }
 

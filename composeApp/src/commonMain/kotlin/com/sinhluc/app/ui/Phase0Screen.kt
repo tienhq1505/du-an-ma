@@ -137,6 +137,65 @@ fun Phase0Screen(
                     )
                 }
 
+                // Cảnh báo lần nhắc bị lỡ (lưu trong device-protected storage khi không gửi được thông báo)
+                state.missedAlarm?.let { missed ->
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer
+                        ),
+                        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "⚠ Cảnh báo: Có lần nhắc bị lỡ",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                text = "Mốc nhắc lúc ${missed.scheduledTimeFormatted} không gửi được thông báo (ghi nhận lúc ${missed.detectedTimeFormatted}).",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                text = "Lý do: ${missed.reason}.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = {
+                                        if (state.requiresRuntimeNotificationPermission) {
+                                            controller.requestNotificationPermissionOrOpenSettings()
+                                        } else {
+                                            controller.openNotificationSettings()
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.error,
+                                        contentColor = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                ) {
+                                    Text("Bật thông báo")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        controller.clearMissedAlarm()
+                                        state = controller.readState()
+                                    }
+                                ) {
+                                    Text("Đã biết")
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // 1. Thẻ Đặt nhắc thử
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -291,8 +350,12 @@ fun Phase0Screen(
                         PermissionStatusRow(
                             title = "1. Quyền thông báo",
                             isOk = state.notificationGranted,
-                            okText = "Đã bật thông báo",
-                            warnText = "Chưa cấp quyền / Đang tắt thông báo",
+                            okText = "Đã bật thông báo và kênh nhắc việc",
+                            warnText = if (!state.notificationChannelEnabled && !state.requiresRuntimeNotificationPermission) {
+                                "Kênh thông báo 'Nhắc việc Sinh Lực' đang bị tắt"
+                            } else {
+                                "Chưa cấp quyền / Đang tắt thông báo"
+                            },
                             primaryActionLabel = if (!state.notificationGranted && state.requiresRuntimeNotificationPermission) {
                                 "Xin quyền"
                             } else {
