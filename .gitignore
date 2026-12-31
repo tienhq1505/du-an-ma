@@ -1,0 +1,21 @@
+# Keystore & signing secrets
+keystore/
+*.jks
+*.keystore
+keystore.properties
+
+# Local environment
+local.properties
+
+# Gradle & build outputs
+build/
+*/build/
+.gradle/
+.kotlin/
+*.apk
+
+# IDE & OS
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
